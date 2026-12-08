@@ -1,10 +1,8 @@
 package mcp
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
+	"reflect"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/zfogg/spaniel/internal/querydsl"
@@ -19,22 +17,30 @@ type QuerySignalInput struct {
 	Limit              int               `json:"limit,omitempty" jsonschema:"page size; default 100, maximum 1000"`
 	Page               int               `json:"page,omitempty" jsonschema:"1-based page; default 1"`
 }
-type QuerySignalOutput struct {
-	SessionID string           `json:"session_id"`
-	Page      int              `json:"page"`
-	Limit     int              `json:"limit"`
-	Total     int64            `json:"total"`
-	HasMore   bool             `json:"has_more"`
-	Rows      []map[string]any `json:"rows"`
+type signalQueryOutput[Rows any] struct {
+	SessionID string `json:"session_id"`
+	Page      int    `json:"page"`
+	Limit     int    `json:"limit"`
+	Total     int64  `json:"total"`
+	HasMore   bool   `json:"has_more"`
+	Rows      Rows   `json:"rows"`
 }
+
+type QuerySignalOutput = signalQueryOutput[[]map[string]any]
 
 func (h *handler) registerSignalQueries(s *mcpsdk.Server) {
 	for _, signal := range []string{"spans", "traces", "metrics"} {
-		signal := signal
-		addTOONTool(s, &mcpsdk.Tool{Name: "query_" + signal, Description: "Search " + signal + " in a telemetry session.", Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in QuerySignalInput) (*mcpsdk.CallToolResult, QuerySignalOutput, error) {
+		spec := telemetryResult{schema: reflect.TypeFor[QuerySignalOutput](), rowKey: "rows", columns: []string{"attributes"}}
+		if signal == "metrics" {
+			spec.columns = append(spec.columns, "series_attributes", "scope_attributes", "explicit_bounds", "bucket_counts", "exp_positive_counts", "exp_negative_counts", "summary_quantiles")
+		} else {
+			spec.children = []string{"events", "links"}
+		}
+		type resultPage = signalQueryOutput[any]
+		addTOONTool(s, &mcpsdk.Tool{Name: "query_" + signal, Description: "Search " + signal + " in a telemetry session. Telemetry JSON fields are structured values. A row's resource_id, when present, indexes this response's resources object.", Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in QuerySignalInput) (*mcpsdk.CallToolResult, resultPage, error) {
 			expr, err := querydsl.Parse(in.Query)
 			if err != nil {
-				return nil, QuerySignalOutput{}, err
+				return nil, resultPage{}, err
 			}
 			expr = addAttributeFilters(expr, in.Attributes, in.ResourceAttributes)
 			if in.Limit <= 0 {
@@ -49,24 +55,11 @@ func (h *handler) registerSignalQueries(s *mcpsdk.Server) {
 			session := h.resolveSession(in.SessionID)
 			result, err := h.store.WithContext(ctx).SearchSignals(storage.SignalSearch{Signal: signal, SessionID: session, Expr: expr, Limit: in.Limit, Page: in.Page})
 			if err != nil {
-				return nil, QuerySignalOutput{}, err
+				return nil, resultPage{}, err
 			}
-			data, err := json.Marshal(result.Rows)
-			if err != nil {
-				return nil, QuerySignalOutput{}, err
-			}
-			dec := json.NewDecoder(bytes.NewReader(data))
-			dec.UseNumber()
-			rows := []map[string]any{}
-			if err = dec.Decode(&rows); err != nil {
-				return nil, QuerySignalOutput{}, fmt.Errorf("encode search results: %w", err)
-			}
-			if rows == nil {
-				rows = []map[string]any{}
-			}
-			out := QuerySignalOutput{SessionID: session, Page: in.Page, Limit: in.Limit, Total: result.Total, HasMore: int64(in.Page)*int64(in.Limit) < result.Total, Rows: rows}
+			out := resultPage{SessionID: session, Page: in.Page, Limit: in.Limit, Total: result.Total, HasMore: int64(in.Page)*int64(in.Limit) < result.Total, Rows: result.Rows}
 			return nil, out, nil
-		})
+		}, spec)
 	}
 }
 

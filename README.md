@@ -404,8 +404,40 @@ MCP links pick up changes after restart.
 | `create_session` / `activate_session` / `set_baseline` / `prune_data` | session lifecycle and retention |
 
 Mutating tools are only registered with `--mcp-allow-writes`. Tool results use
-[TOON](https://github.com/toon-format/toon-go) text to avoid duplicating large
-telemetry results as JSON; YAML export tools intentionally return YAML.
+[TOON 4.4](https://github.com/toon-format/spec/blob/v4.4.0/SPEC.md) text and
+MCP structured content. YAML export tools return YAML.
+
+`query_spans`, `query_traces`, `query_metrics`, and `query_logs` return
+schema-known telemetry JSON fields as structured values. Uniform objects use
+nested TOON table headers, and arrays or uneven fields can require list form.
+Labels such as `service.name` are literal keys. Integers outside JavaScript's
+safe range, including Unix nanoseconds, are exact decimal strings.
+
+A page may include a `resources` object when reusing resource objects makes the
+TOON text smaller. For any row with `resource_id`, restore its resource from
+`resources[resource_id]`. IDs are local to the page. Without a reference, use
+the row's inline `resource` field as returned, including null or absent values.
+This applies to the structured content as well as the TOON text. For example,
+an abbreviated span page can contain:
+
+```toon
+resources:
+  r0:
+    host.arch: amd64
+    os.type: windows
+    service.name: crosswinds-client
+rows[3]{attributes{feedback.kind,outcome},duration_ns,resource_id,sampled}:
+  sustained,interrupted,313972900,r0,true
+  sustained,completed,2754561500,r0,true
+  instant,completed,342344200,r0,true
+```
+
+On a three-span sample with a shared resource, TOON text dropped from 745
+bytes and 197 tokens with escaped JSON to 476 bytes and 143 tokens with
+nested tables and resource references. A sample with mixed attributes used
+790 bytes and 236 tokens in list form, up from 749 bytes and 198 tokens with
+escaped JSON. Without resource references, the native list used 929 bytes and
+260 tokens. Token counts use `o200k_base`.
 
 It also exposes static resources (`spaniel://schema`, `spaniel://guide`) and
 dynamic resources for dashboards, alerts, spans, traces, logs, and metric

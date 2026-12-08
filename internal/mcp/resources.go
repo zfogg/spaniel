@@ -152,6 +152,24 @@ session. Explicit session IDs preserve scope across drill-downs. Clients can att
 - attributes and resource_attributes maps filter list_traces, list_slow_spans, and get_metric_series before limits. query_logs also accepts resource_attributes; only newly ingested logs contain resource data. All pairs match on the same record; trace filters may match any one span. Root filters retain their existing meaning.
 - Top-level keys are literal (including dots); scalar values compare as text. Empty strings differ from missing keys. Discovery values include JSON types and counts.
 
+## Signal query output
+query_spans, query_traces, query_metrics, and query_logs return schema-known
+JSON columns as structured values. TOON 4.4 uses nested table headers for
+uniform objects and list form for rows with incompatible fields, including
+populated events and links. Dotted telemetry keys are literal.
+
+When a page has a resources object, look up a row's resource_id in that
+object to reconstruct its resource. References are local to a single page.
+Rows without a resource_id use the inline resource field if present. Span
+queries put the records in rows, and query_logs uses logs.
+
+    resources:
+      r0:
+        service.name: crosswinds-client
+    rows[2]{attributes{feedback.kind},resource_id}:
+      sustained,r0
+      instant,r0
+
 ## Escape hatch
 query_sql runs read-only SQL directly against the tables above — use it for
 custom aggregations the typed tools don't cover. Read the spaniel://schema

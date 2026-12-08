@@ -90,7 +90,13 @@ func (d *DB) SearchSignals(f SignalSearch) (SignalSearchResult, error) {
 			return SignalSearchResult{}, err
 		}
 		rows, err := q.Order(d.query.Span.StartNs.Desc()).Limit(f.Limit).Offset((f.Page - 1) * f.Limit).Find()
-		return SignalSearchResult{Rows: rows, Total: total}, err
+		if err != nil {
+			return SignalSearchResult{}, err
+		}
+		if err := d.attachSignalSpanDetails(f.SessionID, rows); err != nil {
+			return SignalSearchResult{}, err
+		}
+		return SignalSearchResult{Rows: rows, Total: total}, nil
 	case "metrics":
 		q := d.query.Metric.Where(d.query.Metric.SessionID.Eq(f.SessionID), predicate)
 		total, err := q.Count()
@@ -102,6 +108,49 @@ func (d *DB) SearchSignals(f SignalSearch) (SignalSearchResult, error) {
 	default:
 		return SignalSearchResult{}, fmt.Errorf("unknown signal %q", f.Signal)
 	}
+}
+
+// Load details in two bounded queries for the page, retaining the trace and
+// session scope because span IDs alone need not be unique in the store.
+func (d *DB) attachSignalSpanDetails(sessionID string, spans []*Span) error {
+	if len(spans) == 0 {
+		return nil
+	}
+	type spanKey struct{ traceID, spanID string }
+	byKey := make(map[spanKey]*Span, len(spans))
+	ids := make([]string, 0, len(spans))
+	for _, span := range spans {
+		byKey[spanKey{span.TraceID, span.SpanID}] = span
+		ids = append(ids, span.SpanID)
+	}
+	events := d.query.SpanEvent
+	// Fetch JSON as text, as the named detail queries do. DuckDB's driver's
+	// JSON decoder would turn attribute integers into float64 before scanning.
+	attributes := field.NewUnsafeFieldRaw("attributes::VARCHAR AS attributes")
+	eventRows, err := events.Select(events.SpanID, events.TraceID, events.SessionID, events.TimeNs, events.Name, attributes).
+		Where(events.SessionID.Eq(sessionID), events.SpanID.In(ids...)).
+		Order(events.TimeNs, events.Name).Find()
+	if err != nil {
+		return fmt.Errorf("load span events: %w", err)
+	}
+	for _, event := range eventRows {
+		if span := byKey[spanKey{event.TraceID, event.SpanID}]; span != nil {
+			span.Events = append(span.Events, event)
+		}
+	}
+	links := d.query.SpanLink
+	linkRows, err := links.Select(links.SpanID, links.TraceID, links.SessionID, links.LinkedTraceID, links.LinkedSpanID, links.TraceState, attributes).
+		Where(links.SessionID.Eq(sessionID), links.SpanID.In(ids...)).
+		Order(links.LinkedTraceID, links.LinkedSpanID).Find()
+	if err != nil {
+		return fmt.Errorf("load span links: %w", err)
+	}
+	for _, link := range linkRows {
+		if span := byKey[spanKey{link.TraceID, link.SpanID}]; span != nil {
+			span.Links = append(span.Links, link)
+		}
+	}
+	return nil
 }
 
 func compileSignalExpr(signal string, n *querydsl.Node) (string, []any, error) {

@@ -3,10 +3,10 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"reflect"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"encoding/json"
 	"github.com/zfogg/spaniel/internal/querydsl"
 	"github.com/zfogg/spaniel/internal/storage"
 )
@@ -17,9 +17,9 @@ func (h *handler) registerLogTools(s *mcpsdk.Server) {
 
 	addTOONTool(s, &mcpsdk.Tool{
 		Name:        "query_logs",
-		Description: "Query stored log records, most recent first. Filter by trace_id, span_id, service, severity range, or a [from_ns, to_ns] time window. Defaults to the active session; results are paginated.",
+		Description: "Query stored log records, most recent first. Filter by trace_id, span_id, service, severity range, or a [from_ns, to_ns] time window. Defaults to the active session; results are paginated. A log's resource_id, when present, indexes this response's resources object.",
 		Annotations: readOnly,
-	}, h.queryLogs)
+	}, h.queryLogs, telemetryResult{schema: reflect.TypeFor[QueryLogsOutput](), rowKey: "logs", columns: []string{"attributes"}})
 
 	addTOONTool(s, &mcpsdk.Tool{
 		Name:        "search",
@@ -58,17 +58,27 @@ type LogOut struct {
 	SpanID      string         `json:"span_id,omitempty"`
 }
 
-type QueryLogsOutput struct {
-	Page      int      `json:"page"`
-	Limit     int      `json:"limit"`
-	Total     int      `json:"total"`
-	HasMore   bool     `json:"has_more"`
-	SessionID string   `json:"session_id"`
-	Count     int      `json:"count"`
-	Logs      []LogOut `json:"logs"`
+type queryLogsOutput[Row any] struct {
+	Page      int    `json:"page"`
+	Limit     int    `json:"limit"`
+	Total     int    `json:"total"`
+	HasMore   bool   `json:"has_more"`
+	SessionID string `json:"session_id"`
+	Count     int    `json:"count"`
+	Logs      []Row  `json:"logs"`
 }
 
-func (h *handler) queryLogs(ctx context.Context, _ *mcpsdk.CallToolRequest, in QueryLogsInput) (*mcpsdk.CallToolResult, QueryLogsOutput, error) {
+type QueryLogsOutput = queryLogsOutput[LogOut]
+
+type logQueryRow struct {
+	LogOut
+	Attributes string `json:"attributes,omitempty"`
+	Resource   string `json:"resource,omitempty"`
+}
+
+type logQueryResult = queryLogsOutput[logQueryRow]
+
+func (h *handler) queryLogs(ctx context.Context, _ *mcpsdk.CallToolRequest, in QueryLogsInput) (*mcpsdk.CallToolResult, logQueryResult, error) {
 	limit := in.Limit
 	if limit <= 0 {
 		limit = 100
@@ -81,7 +91,7 @@ func (h *handler) queryLogs(ctx context.Context, _ *mcpsdk.CallToolRequest, in Q
 	maxSev := severityNum(in.MaxSeverity)
 	fromNs, toNs, err := parseTimeWindow(in.FromNs, in.ToNs)
 	if err != nil {
-		return nil, QueryLogsOutput{}, err
+		return nil, logQueryResult{}, err
 	}
 
 	filter := storage.LogFilter{
@@ -100,54 +110,54 @@ func (h *handler) queryLogs(ctx context.Context, _ *mcpsdk.CallToolRequest, in Q
 	if filter.Page <= 0 {
 		filter.Page = 1
 	}
+	var total int
+	var logs []*storage.Log
+	store := h.store.WithContext(ctx)
 	if in.Query != "" || len(in.ResourceAttributes) > 0 {
 		expr, err := querydsl.Parse(in.Query)
 		if err != nil {
-			return nil, QueryLogsOutput{}, err
+			return nil, logQueryResult{}, err
 		}
 		expr = addAttributeFilters(expr, in.Attributes, in.ResourceAttributes)
-		result, err := h.store.WithContext(ctx).SearchSignals(storage.SignalSearch{Signal: "logs", SessionID: sessionID, Expr: expr, Limit: limit, Page: filter.Page, LogFilter: &filter})
+		result, err := store.SearchSignals(storage.SignalSearch{
+			Signal: "logs", SessionID: sessionID, Expr: expr,
+			Limit: limit, Page: filter.Page, LogFilter: &filter,
+		})
 		if err != nil {
-			return nil, QueryLogsOutput{}, err
+			return nil, logQueryResult{}, err
 		}
-		logs := result.Rows.([]*storage.Log)
-		out := QueryLogsOutput{Page: filter.Page, Limit: limit, Total: int(result.Total), HasMore: int64(filter.Page)*int64(limit) < result.Total, SessionID: sessionID, Logs: []LogOut{}}
-		for _, l := range logs {
-			row := LogOut{TimestampNs: l.TimestampNs, Severity: severityString(l.Severity), Body: l.Body, Service: l.ServiceName, TraceID: l.TraceID, SpanID: l.SpanID}
-			_ = json.Unmarshal([]byte(l.Attributes), &row.Attributes)
-			_ = json.Unmarshal([]byte(l.Resource), &row.Resource)
-			out.Logs = append(out.Logs, row)
+		logs, total = result.Rows.([]*storage.Log), int(result.Total)
+	} else {
+		total, err = store.CountLogs(filter)
+		if err != nil {
+			return nil, logQueryResult{}, fmt.Errorf("count results: %w", err)
 		}
-		out.Count = len(out.Logs)
-		return nil, out, nil
-	}
-	total, err := h.store.WithContext(ctx).CountLogs(filter)
-	if err != nil {
-		return nil, QueryLogsOutput{}, fmt.Errorf("count results: %w", err)
-	}
-	logs, err := h.store.WithContext(ctx).ListLogs(filter)
-	if err != nil {
-		return nil, QueryLogsOutput{}, fmt.Errorf("query logs: %w", err)
+		logs, err = store.ListLogs(filter)
+		if err != nil {
+			return nil, logQueryResult{}, fmt.Errorf("query logs: %w", err)
+		}
 	}
 
-	out := QueryLogsOutput{Page: filter.Page, Limit: limit, Total: total, HasMore: filter.Page <= total/limit && filter.Page*limit < total, SessionID: sessionID, Logs: []LogOut{}}
-	for _, l := range logs {
-		row := LogOut{
-			TimestampNs: l.TimestampNs,
-			Severity:    severityString(l.Severity),
-			Body:        l.Body,
-			Service:     l.ServiceName,
-			TraceID:     l.TraceID,
-			SpanID:      l.SpanID,
-		}
-		_ = json.Unmarshal([]byte(l.Attributes), &row.Attributes)
-		_ = json.Unmarshal([]byte(l.Resource), &row.Resource)
-		out.Logs = append(out.Logs, row)
-		if len(out.Logs) >= limit {
-			break
+	logs = logs[:min(len(logs), limit)]
+	out := logQueryResult{
+		Page: filter.Page, Limit: limit, Total: total, SessionID: sessionID,
+		HasMore: filter.Page <= total/limit && filter.Page*limit < total,
+		Logs:    make([]logQueryRow, len(logs)), Count: len(logs),
+	}
+	for i, l := range logs {
+		out.Logs[i] = logQueryRow{
+			LogOut: LogOut{
+				TimestampNs: l.TimestampNs,
+				Severity:    severityString(l.Severity),
+				Body:        l.Body,
+				Service:     l.ServiceName,
+				TraceID:     l.TraceID,
+				SpanID:      l.SpanID,
+			},
+			Attributes: l.Attributes,
+			Resource:   l.Resource,
 		}
 	}
-	out.Count = len(out.Logs)
 	return nil, out, nil
 }
 

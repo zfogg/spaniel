@@ -24,12 +24,15 @@ import (
 var registeredToolNames sync.Map
 
 // addTOONTool returns compact TOON text alongside schema-validated structured data.
-func addTOONTool[In, Out any](s *mcpsdk.Server, tool *mcpsdk.Tool, handler mcpsdk.ToolHandlerFor[In, Out]) {
+func addTOONTool[In, Out any](s *mcpsdk.Server, tool *mcpsdk.Tool, handler mcpsdk.ToolHandlerFor[In, Out], telemetry ...telemetryResult) {
 	registeredToolNames.Store(tool.Name, struct{}{})
 	if tool.OutputSchema == nil {
 		typ := reflect.TypeFor[Out]()
 		if typ.Kind() == reflect.Pointer {
 			typ = typ.Elem()
+		}
+		if len(telemetry) > 0 {
+			typ = telemetry[0].schema
 		}
 		schema, err := jsonschema.ForType(typ, &jsonschema.ForOptions{})
 		if err != nil {
@@ -44,11 +47,28 @@ func addTOONTool[In, Out any](s *mcpsdk.Server, tool *mcpsdk.Tool, handler mcpsd
 			panic(err)
 		}
 		widenIntegerSchemas(value)
+		if len(telemetry) > 0 {
+			properties := value.(map[string]any)["properties"].(map[string]any)
+			properties["resources"] = map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "object"}}
+			items := properties[telemetry[0].rowKey].(map[string]any)["items"].(map[string]any)
+			if fields, ok := items["properties"].(map[string]any); ok {
+				fields["resource_id"] = map[string]any{"type": "string"}
+				fields["resource"] = map[string]any{}
+				for _, column := range telemetry[0].columns {
+					fields[column] = map[string]any{}
+				}
+			}
+		}
 		tool.OutputSchema = value
 	}
 	mcpsdk.AddTool[In, any](s, tool, func(ctx context.Context, req *mcpsdk.CallToolRequest, in In) (*mcpsdk.CallToolResult, any, error) {
 		var zero any
 		result, out, err := handler(ctx, req, in)
+		var data []byte
+		var structured any
+		if err == nil && len(telemetry) > 0 {
+			data, structured, err = telemetry[0].encode(out)
+		}
 		if err != nil {
 			message := errtext.Message(err.Error())
 			code := "tool_error"
@@ -65,26 +85,35 @@ func addTOONTool[In, Out any](s *mcpsdk.Server, tool *mcpsdk.Tool, handler mcpsd
 			}
 			return &mcpsdk.CallToolResult{IsError: true, Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: message}}, StructuredContent: map[string]any{"code": code, "message": message, "retryable": retryable}}, zero, nil
 		}
-		data, err := toongo.Marshal(sqlformat.Presentation(out))
-		if err != nil {
-			return nil, zero, fmt.Errorf("encode TOON result: %w", err)
+		if len(telemetry) == 0 {
+			data, err = toongo.Marshal(sqlformat.Presentation(out))
+			if err != nil {
+				return nil, zero, fmt.Errorf("encode TOON result: %w", err)
+			}
+			structured, err = jsonModel(out)
+			if err != nil {
+				return nil, nil, fmt.Errorf("encode structured result: %w", err)
+			}
+			structured = preserveLargeIntegers(structured)
 		}
 		if result == nil {
 			result = &mcpsdk.CallToolResult{}
 		}
 		result.Content = []mcpsdk.Content{&mcpsdk.TextContent{Text: string(data)}}
-		raw, err := json.Marshal(out)
-		if err != nil {
-			return nil, nil, fmt.Errorf("encode structured result: %w", err)
-		}
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		var structured any
-		if err := decoder.Decode(&structured); err != nil {
-			return nil, nil, err
-		}
-		return result, preserveLargeIntegers(structured), nil
+		return result, structured, nil
 	})
+}
+
+func jsonModel(value any) (any, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var model any
+	err = decoder.Decode(&model)
+	return model, err
 }
 
 // addTextTool is for outputs whose native format is intentional, such as YAML
