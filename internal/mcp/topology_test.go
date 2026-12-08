@@ -128,8 +128,9 @@ func TestGetMetricSeries(t *testing.T) {
 		if p.Service != "api" {
 			t.Errorf("point service = %q, want api", p.Service)
 		}
-		if p.Attributes["route"] != "/api/users" {
-			t.Errorf("point route attr = %q, want /api/users", p.Attributes["route"])
+		attributes, ok := p.Attributes.(map[string]any)
+		if !ok || attributes["route"] != "/api/users" {
+			t.Errorf("point attributes = %#v, want route /api/users", p.Attributes)
 		}
 	}
 }
