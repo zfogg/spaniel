@@ -49,11 +49,20 @@ func addTOONTool[In, Out any](s *mcpsdk.Server, tool *mcpsdk.Tool, handler mcpsd
 		widenIntegerSchemas(value)
 		if len(telemetry) > 0 {
 			properties := value.(map[string]any)["properties"].(map[string]any)
+			dictionarySchema := map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "object"}}
+			properties["common_attributes"] = map[string]any{
+				"type": "object", "description": "Attributes shared by every row in this response. Merge these with each row's inline attributes.",
+			}
+			properties["attribute_sets"] = map[string]any{
+				"type": "object", "additionalProperties": map[string]any{"type": "object"},
+				"description": "Shared attributes for rows with attributes_id. Merge attribute_sets[attributes_id] with that row's inline attributes.",
+			}
 			if telemetry[0].resource {
-				properties["resources"] = map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "object"}}
+				properties["resources"] = dictionarySchema
 			}
 			items := properties[telemetry[0].rowKey].(map[string]any)["items"].(map[string]any)
 			if fields, ok := items["properties"].(map[string]any); ok {
+				fields["attributes_id"] = map[string]any{"type": "string", "description": "Look up this ID in attribute_sets and merge the result with this row's inline attributes."}
 				if telemetry[0].resource {
 					fields["resource_id"] = map[string]any{"type": "string"}
 					fields["resource"] = map[string]any{}

@@ -414,6 +414,13 @@ Metric series points also return structured attributes and exemplars.
 Labels such as `service.name` are literal keys. Integers outside JavaScript's
 safe range, including Unix nanoseconds, are exact decimal strings.
 
+To reconstruct a row's OpenTelemetry attributes, begin with the page's
+optional `common_attributes` object. When the row has an `attributes_id`,
+include `attribute_sets[attributes_id]`. Merge inline `attributes` on top.
+If shared attributes apply and the row has no inline attributes, the shared
+values are the entire object. A page can keep attributes inline when that uses
+fewer bytes.
+
 A page may include a `resources` object when reusing resource objects makes the
 TOON text smaller. For any row with `resource_id`, restore its resource from
 `resources[resource_id]`. IDs are local to the page. Without a reference, use
@@ -434,8 +441,9 @@ rows[3]{attributes{feedback.kind,outcome},duration_ns,resource_id,sampled}:
 ```
 
 On a three-span sample with a shared resource, TOON text dropped from 745
-bytes and 197 tokens with escaped JSON to 476 bytes and 143 tokens with
-nested tables and resource references. A sample with mixed attributes used
+bytes and 197 tokens with escaped JSON to 449 bytes and 141 tokens with
+nested tables, resource references, and shared attributes. Resource
+references alone used 476 bytes and 143 tokens. A sample with mixed attributes used
 790 bytes and 236 tokens in list form, up from 749 bytes and 198 tokens with
 escaped JSON. Without resource references, the native list used 929 bytes and
 260 tokens. Token counts use `o200k_base`.

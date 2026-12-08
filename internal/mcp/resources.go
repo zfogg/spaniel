@@ -158,6 +158,22 @@ JSON columns as structured values. TOON 4.4 uses nested table headers for
 uniform objects and list form for rows with incompatible fields, including
 populated events and links. Dotted telemetry keys are literal.
 
+Reconstruct each row's OpenTelemetry attributes before using them:
+1. Start with common_attributes when present. It applies to every row.
+2. If the row has attributes_id, include attribute_sets[attributes_id].
+3. Merge the row's inline attributes on top. These are the per-row fields.
+   When any shared attributes apply, a missing inline attributes field means
+   the shared values are the complete attribute object.
+
+For example, the following rows both have deployment.environment=production
+and their own outcome value:
+
+    common_attributes:
+      deployment.environment: production
+    rows[2]{attributes{outcome},duration_ns}:
+      completed,100
+      interrupted,200
+
 When a page has a resources object, look up a row's resource_id in that
 object to reconstruct its resource. References are local to a single page.
 Rows without a resource_id use the inline resource field if present. Span

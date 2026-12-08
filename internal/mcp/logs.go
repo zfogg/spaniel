@@ -17,7 +17,7 @@ func (h *handler) registerLogTools(s *mcpsdk.Server) {
 
 	addTOONTool(s, &mcpsdk.Tool{
 		Name:        "query_logs",
-		Description: "Query stored log records, most recent first. Filter by trace_id, span_id, service, severity range, or a [from_ns, to_ns] time window. Defaults to the active session; results are paginated. A log's resource_id, when present, indexes this response's resources object.",
+		Description: "Query stored log records, most recent first. Filter by trace_id, span_id, service, severity range, or a [from_ns, to_ns] time window. Defaults to the active session; results are paginated. A log's resource_id, when present, indexes this response's resources object. " + sharedAttributesDescription,
 		Annotations: readOnly,
 	}, h.queryLogs, telemetryResult{schema: reflect.TypeFor[QueryLogsOutput](), rowKey: "logs", columns: []string{"attributes"}, resource: true})
 

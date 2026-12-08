@@ -37,7 +37,7 @@ func (h *handler) registerSignalQueries(s *mcpsdk.Server) {
 			spec.children = []string{"events", "links"}
 		}
 		type resultPage = signalQueryOutput[any]
-		addTOONTool(s, &mcpsdk.Tool{Name: "query_" + signal, Description: "Search " + signal + " in a telemetry session. Telemetry JSON fields are structured values. A row's resource_id, when present, indexes this response's resources object.", Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in QuerySignalInput) (*mcpsdk.CallToolResult, resultPage, error) {
+		addTOONTool(s, &mcpsdk.Tool{Name: "query_" + signal, Description: "Search " + signal + " in a telemetry session. Telemetry JSON fields are structured values. A row's resource_id, when present, indexes this response's resources object. " + sharedAttributesDescription, Annotations: &mcpsdk.ToolAnnotations{ReadOnlyHint: true}}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in QuerySignalInput) (*mcpsdk.CallToolResult, resultPage, error) {
 			expr, err := querydsl.Parse(in.Query)
 			if err != nil {
 				return nil, resultPage{}, err

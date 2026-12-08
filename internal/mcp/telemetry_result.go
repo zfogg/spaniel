@@ -21,6 +21,8 @@ type telemetryResult struct {
 	resource bool
 }
 
+const sharedAttributesDescription = "Apply common_attributes to every row. A row with attributes_id also inherits attribute_sets[attributes_id]. Merge the row's inline attributes on top to reconstruct all OpenTelemetry attributes."
+
 type resourceReference struct {
 	id    string
 	value map[string]any
@@ -93,11 +95,28 @@ func (spec telemetryResult) encode(out any) ([]byte, any, error) {
 		row["resource"], ids[i] = ref.value, ref.id
 	}
 
+	// Compare attribute values before integers outside the safe range are
+	// converted to strings, so numbers never match decimal strings.
+	shared, allRows := commonAttributes(rows)
 	preserveLargeIntegers(page)
-	inline, err := toongo.Marshal(page)
-	if err != nil || !repeated {
-		return inline, page, err
+	encoded, err := toongo.Marshal(page)
+	if err != nil {
+		return nil, nil, err
 	}
+	if repeated {
+		encoded, page, err = compactResources(page, spec.rowKey, rows, ids, references, encoded)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(shared) != 0 {
+		preserveLargeIntegers(shared)
+		return compactAttributes(page, spec.rowKey, shared, allRows, encoded)
+	}
+	return encoded, page, nil
+}
+
+func compactResources(page map[string]any, rowKey string, rows []any, ids []string, references map[string]resourceReference, inline []byte) ([]byte, map[string]any, error) {
 	dictionary := make(map[string]any, len(references))
 	for _, ref := range references {
 		dictionary[ref.id] = ref.value
@@ -113,7 +132,84 @@ func (spec telemetryResult) encode(out any) ([]byte, any, error) {
 			compactedRows[i] = row
 		}
 	}
-	compacted[spec.rowKey], compacted["resources"] = compactedRows, dictionary
+	compacted[rowKey], compacted["resources"] = compactedRows, dictionary
+	encoded, err := toongo.Marshal(compacted)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(encoded) < len(inline) {
+		return encoded, compacted, nil
+	}
+	return inline, page, nil
+}
+
+// commonAttributes finds key/value pairs shared by every non-empty attribute
+// object on the page. Missing, null and empty attribute values stay inline.
+func commonAttributes(rows []any) (map[string]any, bool) {
+	if len(rows) < 2 {
+		return nil, false
+	}
+	var shared map[string]any
+	count := 0
+	for _, item := range rows {
+		attributes, _ := item.(map[string]any)["attributes"].(map[string]any)
+		if len(attributes) == 0 {
+			continue
+		}
+		count++
+		if shared == nil {
+			shared = maps.Clone(attributes)
+			continue
+		}
+		for key, value := range shared {
+			other, present := attributes[key]
+			if !present || !reflect.DeepEqual(value, other) {
+				delete(shared, key)
+			}
+		}
+		if len(shared) == 0 {
+			return nil, false
+		}
+	}
+	if count < 2 {
+		return nil, false
+	}
+	return shared, count == len(rows)
+}
+
+func compactAttributes(page map[string]any, rowKey string, shared map[string]any, allRows bool, inline []byte) ([]byte, map[string]any, error) {
+	rows := page[rowKey].([]any)
+	compactedRows := make([]any, len(rows))
+	for i, item := range rows {
+		row := item.(map[string]any)
+		attributes, _ := row["attributes"].(map[string]any)
+		compactedRows[i] = row
+		if len(attributes) == 0 {
+			continue
+		}
+		row = maps.Clone(row)
+		if !allRows {
+			row["attributes_id"] = "a0"
+		}
+		delete(row, "attributes")
+		if len(attributes) > len(shared) {
+			remaining := make(map[string]any, len(attributes)-len(shared))
+			for key, value := range attributes {
+				if _, present := shared[key]; !present {
+					remaining[key] = value
+				}
+			}
+			row["attributes"] = remaining
+		}
+		compactedRows[i] = row
+	}
+	compacted := maps.Clone(page)
+	compacted[rowKey] = compactedRows
+	if allRows {
+		compacted["common_attributes"] = shared
+	} else {
+		compacted["attribute_sets"] = map[string]any{"a0": shared}
+	}
 	encoded, err := toongo.Marshal(compacted)
 	if err != nil {
 		return nil, nil, err

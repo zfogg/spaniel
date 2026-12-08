@@ -42,7 +42,7 @@ func (h *handler) registerTopologyTools(s *mcpsdk.Server) {
 
 	addTOONTool(s, &mcpsdk.Tool{
 		Name:        "get_metric_series",
-		Description: "Get the time-series data points for one metric (by name), optionally narrowed by service and a [from_ns, to_ns] time window. Points include value, attributes, and exemplar links to traces. Defaults to the active session.",
+		Description: "Get the time-series data points for one metric (by name), optionally narrowed by service and a [from_ns, to_ns] time window. Points include value, attributes, and exemplar links to traces. Defaults to the active session. " + sharedAttributesDescription,
 		Annotations: readOnly,
 	}, h.getMetricSeries, telemetryResult{
 		schema: reflect.TypeFor[GetMetricSeriesOutput](), rowKey: "points", columns: []string{"attributes", "exemplars"},

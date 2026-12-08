@@ -120,7 +120,11 @@ func TestGetMetricSeries(t *testing.T) {
 	cs, store := connect(t, Options{Version: "t"})
 	seedMetrics(t, store, store.ActiveSessionID())
 
-	out := callStructured[GetMetricSeriesOutput](t, cs, "get_metric_series", map[string]any{"name": "http.req.count"})
+	type metricSeriesPage struct {
+		GetMetricSeriesOutput
+		CommonAttributes map[string]any `json:"common_attributes"`
+	}
+	out := callStructured[metricSeriesPage](t, cs, "get_metric_series", map[string]any{"name": "http.req.count"})
 	if out.Count != 2 {
 		t.Fatalf("expected 2 points, got %d (%+v)", out.Count, out.Points)
 	}
@@ -128,9 +132,13 @@ func TestGetMetricSeries(t *testing.T) {
 		if p.Service != "api" {
 			t.Errorf("point service = %q, want api", p.Service)
 		}
-		attributes, ok := p.Attributes.(map[string]any)
-		if !ok || attributes["route"] != "/api/users" {
-			t.Errorf("point attributes = %#v, want route /api/users", p.Attributes)
+		attributes, _ := p.Attributes.(map[string]any)
+		route, present := attributes["route"]
+		if !present {
+			route = out.CommonAttributes["route"]
+		}
+		if route != "/api/users" {
+			t.Errorf("point route attribute = %#v, want /api/users", route)
 		}
 	}
 }

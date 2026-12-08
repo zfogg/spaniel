@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -128,6 +129,79 @@ func TestTelemetryResourceDictionary(t *testing.T) {
 	}
 }
 
+func TestTelemetrySharedAttributes(t *testing.T) {
+	long := strings.Repeat("shared-service/", 12)
+	rows := []map[string]any{
+		{"attributes": fmt.Sprintf(`{"deployment.name":%q,"nested":{"count":10.00},"outcome":"completed"}`, long)},
+		{"attributes": fmt.Sprintf(`{"nested":{"count":1e1},"deployment.name":%q,"outcome":"interrupted"}`, long)},
+		{"attributes": fmt.Sprintf(`{"deployment.name":%q,"nested":{"count":10},"outcome":"timeout"}`, long)},
+	}
+	wantShared := map[string]any{"deployment.name": long, "nested": map[string]any{"count": 10}}
+	for _, allRows := range []bool{true, false} {
+		t.Run(fmt.Sprintf("all_rows=%t", allRows), func(t *testing.T) {
+			input := rows
+			if !allRows {
+				input = append(append([]map[string]any(nil), rows...), map[string]any{}, map[string]any{"attributes": "{}"}, map[string]any{"attributes": "null"})
+			}
+			wire, typed, err := spanTelemetry.encode(map[string]any{"rows": input})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireTOONRoundTrip(t, wire, typed)
+			out := typed.(map[string]any)
+			if allRows {
+				requireSameJSON(t, out["common_attributes"], wantShared)
+				if _, exists := out["attribute_sets"]; exists || strings.Contains(string(wire), "attributes_id") {
+					t.Fatalf("unexpected row references in:\n%s", wire)
+				}
+			} else {
+				requireSameJSON(t, out["attribute_sets"], map[string]any{"a0": wantShared})
+				if _, exists := out["common_attributes"]; exists {
+					t.Fatalf("unexpected page attributes in:\n%s", wire)
+				}
+			}
+			for i, item := range out["rows"].([]any) {
+				row := item.(map[string]any)
+				if i < len(rows) {
+					if !allRows && row["attributes_id"] != "a0" {
+						t.Fatalf("unresolved attributes: %v", row)
+					}
+					original := maps.Clone(rows[i])
+					if err := decodeTelemetryColumns(original, []string{"attributes"}); err != nil {
+						t.Fatal(err)
+					}
+					reconstructed := maps.Clone(wantShared)
+					maps.Copy(reconstructed, row["attributes"].(map[string]any))
+					requireSameJSON(t, reconstructed, original["attributes"])
+				} else {
+					attributes, present := row["attributes"]
+					if row["attributes_id"] != nil || present != (i != 3) || (i == 5 && attributes != nil) {
+						t.Fatalf("changed missing/empty/null attributes: %v", row)
+					}
+					if i == 4 {
+						requireSameJSON(t, attributes, map[string]any{})
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTelemetrySmallSharedAttributesStayInline(t *testing.T) {
+	input := map[string]any{"rows": []map[string]any{
+		{"attributes": `{"k":1}`},
+		{"attributes": `{"k":1}`},
+	}}
+	wire, typed, err := spanTelemetry.encode(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wire), "rows[2]{attributes{k}}:") {
+		t.Fatalf("expected compact inline attributes:\n%s", wire)
+	}
+	requireTOONRoundTrip(t, wire, typed)
+}
+
 func TestTelemetryQueryNativeOutput(t *testing.T) {
 	cs, db := connect(t, Options{})
 	session := db.ActiveSessionID()
@@ -137,7 +211,7 @@ func TestTelemetryQueryNativeOutput(t *testing.T) {
 		if err := db.InsertSpan(&storage.Span{
 			SessionID: session, TraceID: name, SpanID: name, Name: name,
 			StartNs: now - int64(i), Sampled: true, DurationNs: 313972900,
-			Attributes: fmt.Sprintf(`{"feedback.kind":"sustained","outcome":%q}`, name), Resource: resource,
+			Attributes: fmt.Sprintf(`{"feedback.kind":%q,"outcome":%q}`, []string{"sustained", "sustained", "instant"}[i], name), Resource: resource,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -152,6 +226,26 @@ func TestTelemetryQueryNativeOutput(t *testing.T) {
 		requireTOONRoundTrip(t, []byte(wire), result.StructuredContent)
 		return wire, result.StructuredContent.(map[string]any)
 	}
+	tools, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var advertised bool
+	for _, tool := range tools.Tools {
+		if tool.Name == "query_spans" {
+			schema, err := json.Marshal(tool.OutputSchema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			advertised = strings.Contains(tool.Description, "Apply common_attributes to every row") &&
+				strings.Contains(tool.Description, "attribute_sets[attributes_id]") &&
+				bytes.Contains(schema, []byte(`"common_attributes"`)) &&
+				bytes.Contains(schema, []byte(`"attribute_sets"`))
+		}
+	}
+	if !advertised {
+		t.Fatal("query_spans must advertise the shared attribute contract")
+	}
 	for _, tool := range []string{"query_spans", "query_traces"} {
 		wire, page := call(tool, nil)
 		if !strings.Contains(wire, "rows[3]{attributes{feedback.kind,outcome},") || strings.Count(wire, "crosswinds-client") != 1 {
@@ -162,7 +256,22 @@ func TestTelemetryQueryNativeOutput(t *testing.T) {
 			t.Fatalf("%s row: %v", tool, row)
 		}
 	}
-	wire, page := call("query_spans", map[string]any{"limit": 1, "page": 2})
+	for i := range 3 {
+		id := fmt.Sprintf("shared-%d", i)
+		if err := db.InsertSpan(&storage.Span{
+			SessionID: session, TraceID: id, SpanID: id, Name: "shared-attributes",
+			StartNs:    now - int64(i) - 100,
+			Attributes: fmt.Sprintf(`{"deployment.name":%q,"outcome":%d}`, strings.Repeat("long-test-service-", 10), i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sharedWire, sharedPage := call("query_spans", map[string]any{"query": "name=shared-attributes"})
+	if !strings.Contains(sharedWire, "common_attributes:") || strings.Contains(sharedWire, "attributes_id") ||
+		len(sharedPage["rows"].([]any)) != 3 {
+		t.Fatalf("shared attributes:\n%s", sharedWire)
+	}
+	wire, page := call("query_spans", map[string]any{"limit": 1, "page": 2, "query": "name!=shared-attributes"})
 	if page["has_more"] != true || page["resources"] != nil || !strings.Contains(wire, "resource{host.arch,os.type,service.name}") {
 		t.Fatalf("second page:\n%s", wire)
 	}
@@ -178,7 +287,7 @@ func TestTelemetryQueryNativeOutput(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	wire, page = call("query_spans", nil)
+	wire, page = call("query_spans", map[string]any{"query": "name!=shared-attributes"})
 	row := page["rows"].([]any)[0].(map[string]any)
 	if !strings.Contains(wire, "rows[3]:\n") || strings.Contains(wire, "other-event") || len(row["events"].([]any)) != 1 ||
 		row["events"].([]any)[0].(map[string]any)["time_ns"] != "1794074157898417902" || len(row["links"].([]any)) != 1 {
