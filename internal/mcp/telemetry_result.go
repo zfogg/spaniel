@@ -18,6 +18,7 @@ type telemetryResult struct {
 	rowKey   string
 	columns  []string
 	children []string
+	resource bool
 }
 
 type resourceReference struct {
@@ -56,7 +57,7 @@ func (spec telemetryResult) encode(out any) ([]byte, any, error) {
 			}
 		}
 		raw, ok := row["resource"].(string)
-		if !ok {
+		if !spec.resource || !ok {
 			continue
 		}
 		if ref, ok := byJSON[raw]; ok {

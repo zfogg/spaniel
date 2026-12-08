@@ -15,7 +15,7 @@ import (
 )
 
 var spanTelemetry = telemetryResult{
-	rowKey: "rows", columns: []string{"attributes"}, children: []string{"events", "links"},
+	rowKey: "rows", columns: []string{"attributes"}, children: []string{"events", "links"}, resource: true,
 }
 
 func TestTelemetryTOONRoundTrip(t *testing.T) {
@@ -204,13 +204,22 @@ func TestTelemetryQueryNativeOutput(t *testing.T) {
 	if row["resource_id"] != "r0" || strings.Count(wire, "crosswinds-client") != 1 {
 		t.Fatalf("log resource dictionary:\n%s", wire)
 	}
-	if err := db.InsertMetric(&storage.Metric{SessionID: session, Name: "histogram", TimestampNs: now, Attributes: `{"literal.key":false}`, Resource: resource, BucketCounts: `[2,18446744073709551615]`, ScopeAttributes: `{"scope":{}}`}); err != nil {
+	if err := db.InsertMetric(&storage.Metric{
+		SessionID: session, Name: "histogram", TimestampNs: now,
+		Attributes: `{"literal.key":false}`, Resource: resource, BucketCounts: `[2,18446744073709551615]`,
+		ScopeAttributes: `{"scope":{}}`, Exemplars: `[{"time_ns":1794074157898417901,"trace_id":"trace"}]`,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	wire, page = call("query_metrics", nil)
 	row = page["rows"].([]any)[0].(map[string]any)
 	if row["bucket_counts"].([]any)[1] != "18446744073709551615" || row["scope_attributes"].(map[string]any)["scope"] == nil {
 		t.Fatalf("metric fields:\n%s", wire)
+	}
+	wire, page = call("get_metric_series", map[string]any{"name": "histogram"})
+	point := page["points"].([]any)[0].(map[string]any)
+	if exemplar := point["exemplars"].([]any)[0].(map[string]any); exemplar["time_ns"] != "1794074157898417901" {
+		t.Fatalf("metric exemplar:\n%s", wire)
 	}
 	if err := db.InsertSpan(&storage.Span{SessionID: session, TraceID: "bad", SpanID: "bad", StartNs: now + 1, Attributes: "invalid"}); err != nil {
 		t.Fatal(err)

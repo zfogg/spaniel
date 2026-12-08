@@ -49,11 +49,15 @@ func addTOONTool[In, Out any](s *mcpsdk.Server, tool *mcpsdk.Tool, handler mcpsd
 		widenIntegerSchemas(value)
 		if len(telemetry) > 0 {
 			properties := value.(map[string]any)["properties"].(map[string]any)
-			properties["resources"] = map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "object"}}
+			if telemetry[0].resource {
+				properties["resources"] = map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "object"}}
+			}
 			items := properties[telemetry[0].rowKey].(map[string]any)["items"].(map[string]any)
 			if fields, ok := items["properties"].(map[string]any); ok {
-				fields["resource_id"] = map[string]any{"type": "string"}
-				fields["resource"] = map[string]any{}
+				if telemetry[0].resource {
+					fields["resource_id"] = map[string]any{"type": "string"}
+					fields["resource"] = map[string]any{}
+				}
 				for _, column := range telemetry[0].columns {
 					fields[column] = map[string]any{}
 				}

@@ -410,6 +410,7 @@ MCP structured content. YAML export tools return YAML.
 `query_spans`, `query_traces`, `query_metrics`, and `query_logs` return
 schema-known telemetry JSON fields as structured values. Uniform objects use
 nested TOON table headers, and arrays or uneven fields can require list form.
+Metric series points also return structured attributes and exemplars.
 Labels such as `service.name` are literal keys. Integers outside JavaScript's
 safe range, including Unix nanoseconds, are exact decimal strings.
 

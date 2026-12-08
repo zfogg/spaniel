@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -43,7 +44,9 @@ func (h *handler) registerTopologyTools(s *mcpsdk.Server) {
 		Name:        "get_metric_series",
 		Description: "Get the time-series data points for one metric (by name), optionally narrowed by service and a [from_ns, to_ns] time window. Points include value, attributes, and exemplar links to traces. Defaults to the active session.",
 		Annotations: readOnly,
-	}, h.getMetricSeries)
+	}, h.getMetricSeries, telemetryResult{
+		schema: reflect.TypeFor[GetMetricSeriesOutput](), rowKey: "points", columns: []string{"attributes", "exemplars"},
+	})
 }
 
 // ---- get_service_map ----
@@ -284,11 +287,11 @@ type GetMetricSeriesInput struct {
 }
 
 type MetricPointOut struct {
-	TimestampNs int64             `json:"timestamp_ns"`
-	Value       float64           `json:"value"`
-	Service     string            `json:"service,omitempty"`
-	Attributes  map[string]string `json:"attributes,omitempty"`
-	Exemplars   string            `json:"exemplars,omitempty"`
+	TimestampNs int64   `json:"timestamp_ns"`
+	Value       float64 `json:"value"`
+	Service     string  `json:"service,omitempty"`
+	Attributes  any     `json:"attributes,omitempty"`
+	Exemplars   any     `json:"exemplars,omitempty"`
 }
 
 type GetMetricSeriesOutput struct {
@@ -328,14 +331,18 @@ func (h *handler) getMetricSeries(ctx context.Context, _ *mcpsdk.CallToolRequest
 
 	out := GetMetricSeriesOutput{SessionID: sessionID, Name: in.Name, Points: []MetricPointOut{}}
 	for _, p := range points {
-		attrs := parseAttrs(p.Attributes)
-		out.Points = append(out.Points, MetricPointOut{
+		point := MetricPointOut{
 			TimestampNs: p.TimestampNs,
 			Value:       p.Value,
 			Service:     p.ServiceName,
-			Attributes:  attrs,
-			Exemplars:   p.Exemplars,
-		})
+		}
+		if p.Attributes != "" {
+			point.Attributes = p.Attributes
+		}
+		if p.Exemplars != "" {
+			point.Exemplars = p.Exemplars
+		}
+		out.Points = append(out.Points, point)
 		if len(out.Points) >= limit {
 			break
 		}

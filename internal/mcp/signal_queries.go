@@ -30,9 +30,9 @@ type QuerySignalOutput = signalQueryOutput[[]map[string]any]
 
 func (h *handler) registerSignalQueries(s *mcpsdk.Server) {
 	for _, signal := range []string{"spans", "traces", "metrics"} {
-		spec := telemetryResult{schema: reflect.TypeFor[QuerySignalOutput](), rowKey: "rows", columns: []string{"attributes"}}
+		spec := telemetryResult{schema: reflect.TypeFor[QuerySignalOutput](), rowKey: "rows", columns: []string{"attributes"}, resource: true}
 		if signal == "metrics" {
-			spec.columns = append(spec.columns, "series_attributes", "scope_attributes", "explicit_bounds", "bucket_counts", "exp_positive_counts", "exp_negative_counts", "summary_quantiles")
+			spec.columns = append(spec.columns, "series_attributes", "scope_attributes", "explicit_bounds", "bucket_counts", "exp_positive_counts", "exp_negative_counts", "summary_quantiles", "exemplars")
 		} else {
 			spec.children = []string{"events", "links"}
 		}
