@@ -51,7 +51,7 @@ type tableAppender struct {
 func (ta *tableAppender) close() error {
 	err := ta.closeNative()
 	if ta.conn != nil {
-		_ = ta.conn.Close()
+		err = errors.Join(err, ta.conn.Close())
 		ta.conn = nil
 	}
 	return err
@@ -94,9 +94,11 @@ type Batcher struct {
 	mu   sync.Mutex
 	apps map[string]*tableAppender
 
-	stop   chan struct{}
-	done   chan struct{}
-	closed bool
+	stop      chan struct{}
+	done      chan struct{}
+	closed    bool
+	closeDone chan struct{}
+	closeErr  error
 	// Keep background/threshold failures until an explicit acknowledgment
 	// barrier observes them. A later successful flush cannot hide lost rows.
 	flushErr       error
@@ -117,8 +119,7 @@ func newBatcher(db *sql.DB) (*Batcher, error) {
 	for _, t := range batchTables {
 		ta, err := newTableAppender(db, t)
 		if err != nil {
-			_ = b.closeAllLocked()
-			return nil, fmt.Errorf("create appender for %s: %w", t, err)
+			return nil, errors.Join(fmt.Errorf("create appender for %s: %w", t, err), b.closeAllLocked())
 		}
 		b.apps[t] = ta
 	}
@@ -137,8 +138,7 @@ func newTableAppender(db *sql.DB, table string) (*tableAppender, error) {
 	ta := &tableAppender{table: table, conn: conn}
 	err = ta.reopen()
 	if err != nil {
-		_ = conn.Close()
-		return nil, err
+		return nil, errors.Join(err, conn.Close())
 	}
 	return ta, nil
 }
@@ -177,9 +177,9 @@ func (b *Batcher) append(table string, args ...driver.Value) error {
 		return err
 	}
 	if err := ta.app.AppendRow(args...); err != nil {
-		b.failLocked(fmt.Errorf("append %s: %w", table, err))
-		b.recreateLocked(table)
-		return fmt.Errorf("append %s: %w", table, err)
+		appendErr := fmt.Errorf("append %s: %w", table, err)
+		b.failLocked(appendErr)
+		return errors.Join(appendErr, b.recreateLocked(table))
 	}
 	ta.pending++
 	b.recordQueueDepthLocked()
@@ -197,7 +197,9 @@ func (b *Batcher) appenderLocked(table string) (*tableAppender, error) {
 	if ta != nil && ta.app != nil {
 		return ta, nil
 	}
-	b.recreateLocked(table)
+	if err := b.recreateLocked(table); err != nil {
+		return nil, err
+	}
 	if ta = b.apps[table]; ta == nil || ta.app == nil {
 		return nil, fmt.Errorf("storage: appender for %s unavailable", table)
 	}
@@ -207,16 +209,23 @@ func (b *Batcher) appenderLocked(table string) (*tableAppender, error) {
 // recreateLocked closes and reopens a table's appender after an error. On
 // failure the slot is left nil and the next append/flush retries. Caller must
 // hold b.mu.
-func (b *Batcher) recreateLocked(table string) {
+func (b *Batcher) recreateLocked(table string) error {
+	var closeErr error
 	if old := b.apps[table]; old != nil {
-		_ = old.close()
+		if err := old.close(); err != nil {
+			closeErr = fmt.Errorf("close appender for %s: %w", table, err)
+			b.failLocked(closeErr)
+		}
 	}
 	ta, err := newTableAppender(b.db, table)
 	if err != nil {
 		b.apps[table] = nil
-		return
+		reopenErr := fmt.Errorf("reopen appender for %s: %w", table, err)
+		b.failLocked(reopenErr)
+		return errors.Join(closeErr, reopenErr)
 	}
 	b.apps[table] = ta
+	return closeErr
 }
 
 // flushTableLocked flushes one appender's buffered rows. Caller must hold b.mu.
@@ -227,11 +236,12 @@ func (b *Batcher) flushTableLocked(ta *tableAppender) error {
 	pending := ta.pending
 	started := time.Now()
 	if err := ta.app.Flush(); err != nil {
-		b.failLocked(fmt.Errorf("flush %s: %w", ta.table, err))
-		b.recreateLocked(ta.table)
+		flushErr := fmt.Errorf("flush %s: %w", ta.table, err)
+		b.failLocked(flushErr)
+		recreateErr := b.recreateLocked(ta.table)
 		telemetry.Catalog().RecordStorage(context.Background(), "write", "error", int64(pending), float64(time.Since(started).Microseconds())/1000)
 		telemetry.Catalog().RecordStorageFlush(context.Background(), ta.table, "error", int64(pending))
-		return fmt.Errorf("flush %s: %w", ta.table, err)
+		return errors.Join(flushErr, recreateErr)
 	}
 	ta.pending = 0
 	b.recordQueueDepthLocked()
@@ -314,6 +324,9 @@ func (b *Batcher) Maintenance(ctx context.Context, fn func(pinned int) error) (e
 		// still be waiting to reacquire this mutex and release its appenders.
 		// Finish that release before reporting zero reserved connections.
 		closeErr := b.closeAllLocked()
+		if closeErr != nil {
+			b.failLocked(closeErr)
+		}
 		return errors.Join(closeErr, fn(0))
 	}
 
@@ -404,18 +417,24 @@ func lockWithContext(ctx context.Context, mu *sync.Mutex) error {
 func (b *Batcher) Close() error {
 	b.mu.Lock()
 	if b.closed {
+		done := b.closeDone
 		b.mu.Unlock()
-		return nil
+		<-done
+		return b.closeErr
 	}
 	b.closed = true
+	b.closeDone = make(chan struct{})
 	b.mu.Unlock()
 
 	close(b.stop)
 	<-b.done // wait for the interval flusher to exit before closing appenders
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.closeAllLocked()
+	b.closeErr = errors.Join(b.flushErr, b.closeAllLocked())
+	close(b.closeDone)
+	err := b.closeErr
+	b.mu.Unlock()
+	return err
 }
 
 // closeAllLocked closes every appender (which flushes any remaining rows) and
@@ -425,7 +444,7 @@ func (b *Batcher) closeAllLocked() error {
 	for _, t := range batchTables {
 		if ta := b.apps[t]; ta != nil {
 			if err := ta.close(); err != nil {
-				errs = append(errs, err)
+				errs = append(errs, fmt.Errorf("close appender for %s: %w", t, err))
 			}
 			b.apps[t] = nil
 		}

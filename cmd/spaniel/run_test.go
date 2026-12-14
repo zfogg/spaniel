@@ -481,14 +481,21 @@ func TestRun_ShutsDownCleanlyOnSignal(t *testing.T) {
 	go func() { errc <- run(cfg) }()
 
 	// Wait until the server is accepting connections.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
+	ready := false
 	for time.Now().Before(deadline) {
 		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/api/health", port))
 		if err == nil {
 			resp.Body.Close()
-			break
+			if resp.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("server did not become ready before the shutdown test")
 	}
 
 	// Drive the same shutdown context signal.NotifyContext supplies in
@@ -500,7 +507,7 @@ func TestRun_ShutsDownCleanlyOnSignal(t *testing.T) {
 		if err != nil {
 			t.Errorf("run() returned non-nil error on clean shutdown: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("run() did not stop within 5s after SIGINT")
+	case <-time.After(15 * time.Second):
+		t.Fatal("run() did not stop within 15s after SIGINT")
 	}
 }

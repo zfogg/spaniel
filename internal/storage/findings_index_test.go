@@ -49,3 +49,33 @@ func TestDeleteObsoleteTraceIssues(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteObsoleteTraceIssuesBatch(t *testing.T) {
+	db := openTestDB(t)
+	for _, issue := range []*TraceIssue{
+		{ID: "a-old", TraceID: "a", SessionID: "one", Kind: "timeout"},
+		{ID: "a-keep", TraceID: "a", SessionID: "one", Kind: "timeout"},
+		{ID: "b-old", TraceID: "b", SessionID: "one", Kind: "timeout"},
+		{ID: "b-keep", TraceID: "b", SessionID: "one", Kind: "timeout"},
+		{ID: "other-session", TraceID: "a", SessionID: "two", Kind: "timeout"},
+		{ID: "other-kind", TraceID: "a", SessionID: "one", Kind: "slow_db"},
+		{ID: "other-trace", TraceID: "c", SessionID: "one", Kind: "timeout"},
+	} {
+		if err := db.UpsertTraceIssue(issue); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.DeleteObsoleteTraceIssuesBatch([]string{"a", "b"}, "one", "timeout", []string{"a-keep", "b-keep"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a-keep", "b-keep", "other-session", "other-kind", "other-trace"} {
+		if _, err := db.GetTraceIssue(id); err != nil {
+			t.Fatalf("lost %s: %v", id, err)
+		}
+	}
+	for _, id := range []string{"a-old", "b-old"} {
+		if issue, err := db.GetTraceIssue(id); err == nil && issue != nil {
+			t.Fatalf("obsolete issue %s remains", id)
+		}
+	}
+}

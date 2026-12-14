@@ -24,6 +24,28 @@ type fakeStorageGuardStore struct {
 	retainSize     bool
 }
 
+func TestRetentionWorkersStopOnCancellation(t *testing.T) {
+	db, err := storage.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	retentionDone := make(chan struct{})
+	guardDone := make(chan struct{})
+	policy := newStorageGuardPolicy(0, false)
+	go func() { defer close(retentionDone); runRetention(ctx, db, storage.RetentionConfig{}, policy) }()
+	go func() { defer close(guardDone); runStorageGuard(ctx, db, policy) }()
+	cancel()
+	for _, done := range []<-chan struct{}{retentionDone, guardDone} {
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("retention worker did not stop")
+		}
+	}
+}
+
 func TestStorageGuardWaitsAfterSlowPassBeforeNextPause(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

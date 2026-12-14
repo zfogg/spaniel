@@ -42,6 +42,43 @@ func (d *DB) RecordNotification(n *NotificationRecord) error {
 	return d.namedQuery("RecordNotification").NotificationRecord.Create(n)
 }
 
+// recordLintNotifications shares the same mutex and deduplication semantics as
+// RecordNotification, while querying and inserting the batch only once.
+func (d *DB) recordLintNotifications(warnings []*LintWarning) error {
+	d.notificationMu.Lock()
+	defer d.notificationMu.Unlock()
+	keys := make([]string, 0, len(warnings))
+	for _, warning := range warnings {
+		keys = append(keys, "lint:"+warning.RuleID+":"+warning.SpanID)
+	}
+	q := d.namedQuery("LintNotificationExisting")
+	existing, err := q.NotificationRecord.Where(q.NotificationRecord.DedupeKey.In(keys...)).Find()
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(existing))
+	for _, item := range existing {
+		seen[item.DedupeKey] = struct{}{}
+	}
+	items := make([]*NotificationRecord, 0, len(warnings))
+	for i, warning := range warnings {
+		key := keys[i]
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		items = append(items, &NotificationRecord{
+			ID: uuid.NewString(), Source: "lint", SourceID: warning.TraceID + ":" + warning.SpanID,
+			Severity: warning.Severity, Title: "Lint: " + warning.RuleID,
+			Body: warning.Message, Link: "/lint", DedupeKey: key, CreatedAt: time.Now().UnixNano(),
+		})
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	return d.namedQuery("RecordLintNotifications").NotificationRecord.Create(items...)
+}
+
 func (d *DB) ListNotifications(source string, page, limit int) ([]*NotificationRecord, int64, error) {
 	return d.ListNotificationsFiltered(NotificationFilter{Source: source}, page, limit)
 }

@@ -27,9 +27,11 @@ const (
 )
 
 var (
-	ErrIngestTooLarge = errors.New("export exceeds configured ingestion request limit")
-	ErrIngestBusy     = errors.New("ingestion queue capacity exceeded; retry export")
-	ErrIngestClosed   = errors.New("ingestion is shutting down; retry export")
+	ErrIngestTooLarge    = errors.New("export exceeds configured ingestion request limit")
+	ErrIngestBusy        = errors.New("ingestion queue capacity exceeded; retry export")
+	ErrIngestMaintenance = errors.New("storage retention maintenance in progress; retry export")
+	ErrIngestClosed      = errors.New("ingestion is shutting down; retry export")
+	ErrIngestWrite       = errors.New("ingestion write failed; retry export")
 )
 
 type batchWork struct {
@@ -41,6 +43,7 @@ type batchWork struct {
 	err         error
 	started     bool
 	finished    bool
+	immediate   bool
 }
 
 // The worker is lazy and exits when idle, so embedders need not maintain an
@@ -50,17 +53,20 @@ type ingestBatcher struct {
 	mu                        sync.Mutex
 	pending                   []*batchWork
 	requests, bytes           int
-	running, closed           bool
+	running, closed, draining bool
 	wake                      chan struct{}
 	idle                      chan struct{}
 	window                    time.Duration
 	flush                     func(context.Context, bool) error
 	failureVersion            func() uint64
+	beginWrite                func() bool
+	endWrite                  func()
 	notify                    func()
+	reportQueue               bool
 }
 
 func newIngestBatcher(flush func(context.Context, bool) error, notify func()) *ingestBatcher {
-	return &ingestBatcher{wake: make(chan struct{}, 1), window: batchWindow, limitRequests: queueRequests, limitBytes: queueBytes, flush: flush, notify: notify}
+	return &ingestBatcher{wake: make(chan struct{}, 1), window: batchWindow, limitRequests: queueRequests, limitBytes: queueBytes, flush: flush, notify: notify, reportQueue: true}
 }
 
 func (b *ingestBatcher) signal() {
@@ -68,6 +74,15 @@ func (b *ingestBatcher) signal() {
 	case b.wake <- struct{}{}:
 	default:
 	}
+}
+
+// expedite stops waiting for collection windows without closing admission.
+// Shutdown still needs to accept the process's final self-telemetry exports.
+func (b *ingestBatcher) expedite() {
+	b.mu.Lock()
+	b.draining = true
+	b.signal()
+	b.mu.Unlock()
 }
 
 func (b *ingestBatcher) enqueue(ctx context.Context, rows, size int, run func(context.Context) error) (*batchWork, error) {
@@ -82,11 +97,28 @@ func (b *ingestBatcher) enqueue(ctx context.Context, rows, size int, run func(co
 	if b.requests >= b.limitRequests || size > b.limitBytes-b.bytes {
 		return nil, ErrIngestBusy
 	}
-	w := &batchWork{ctx: ctx, run: run, rows: rows, bytes: size, queued: time.Now(), done: make(chan struct{})}
-	b.pending = append(b.pending, w)
+	immediate, _ := ctx.Value(immediateBatchKey{}).(bool)
+	w := &batchWork{ctx: ctx, run: run, rows: rows, bytes: size, queued: time.Now(), done: make(chan struct{}), immediate: immediate}
+	if immediate {
+		// Keep internal self exports ahead of queued external work, preserving
+		// FIFO order within each class. The running group is never interrupted.
+		i := 0
+		for i < len(b.pending) && b.pending[i].immediate {
+			i++
+		}
+		b.pending = append(b.pending, nil)
+		copy(b.pending[i+1:], b.pending[i:])
+		b.pending[i] = w
+	} else {
+		b.pending = append(b.pending, w)
+	}
 	b.requests++
 	b.bytes += size
-	telemetry.Catalog().SetIngestBatchQueue(b.requests, b.limitRequests, b.bytes)
+	if b.reportQueue {
+		telemetry.Catalog().SetIngestBatchQueue(b.requests, b.limitRequests, b.bytes)
+	} else {
+		telemetry.Catalog().SetSelfIngestBatchQueue(b.requests, b.bytes)
+	}
 	if !b.running {
 		b.running = true
 		b.idle = make(chan struct{})
@@ -100,7 +132,11 @@ func (b *ingestBatcher) release(w *batchWork) {
 	w.finished = true
 	b.requests--
 	b.bytes -= w.bytes
-	telemetry.Catalog().SetIngestBatchQueue(b.requests, b.limitRequests, b.bytes)
+	if b.reportQueue {
+		telemetry.Catalog().SetIngestBatchQueue(b.requests, b.limitRequests, b.bytes)
+	} else {
+		telemetry.Catalog().SetSelfIngestBatchQueue(b.requests, b.bytes)
+	}
 	w.run = nil
 	close(w.done)
 }
@@ -140,19 +176,24 @@ func (b *ingestBatcher) loop() {
 			return
 		}
 		rows, size, n := 0, 0, 0
+		immediate := false
 		for _, w := range b.pending {
+			if n > 0 && w.immediate != b.pending[0].immediate {
+				break
+			}
 			if n > 0 && (rows+w.rows > batchRows || size+w.bytes > batchBytes) {
 				break
 			}
 			rows += w.rows
 			size += w.bytes
+			immediate = immediate || w.immediate
 			n++
 			if rows >= batchRows || size >= batchBytes {
 				break
 			}
 		}
 		remaining := time.Until(b.pending[0].queued.Add(b.window))
-		ready := b.closed || remaining <= 0 || rows >= batchRows || size >= batchBytes || n < len(b.pending) || b.requests >= b.limitRequests
+		ready := b.closed || b.draining || immediate || remaining <= 0 || rows >= batchRows || size >= batchBytes || n < len(b.pending) || b.requests >= b.limitRequests
 		if !ready {
 			b.mu.Unlock()
 			timer := time.NewTimer(remaining)
@@ -174,9 +215,24 @@ type sessionContextKey struct{}
 type ingestSession struct{ id, label string }
 type batchContextKey struct{}
 type batchFailureContextKey struct{}
+type immediateBatchKey struct{}
+type trustedSelfTelemetryKey struct{}
+
+// WithTrustedSelfTelemetry is used by receivers after verifying the internal
+// self-export token. A service.name supplied by an exporter is not sufficient.
+func WithTrustedSelfTelemetry(ctx context.Context) context.Context {
+	return context.WithValue(ctx, trustedSelfTelemetryKey{}, true)
+}
+
+func isTrustedSelfTelemetry(ctx context.Context) bool {
+	trusted, _ := ctx.Value(trustedSelfTelemetryKey{}).(bool)
+	return trusted
+}
+
 type batchEffects struct {
 	after      []func()
 	complete   []func(error)
+	prepare    map[detectorKey]func() error
 	live       bool
 	flushCtx   context.Context
 	instrument bool
@@ -188,6 +244,26 @@ func effects(ctx context.Context) *batchEffects {
 }
 
 func (b *ingestBatcher) execute(group []*batchWork) {
+	writeHeld := false
+	if b.beginWrite != nil {
+		if !b.beginWrite() {
+			b.mu.Lock()
+			for _, w := range group {
+				if !w.finished {
+					w.err = ErrIngestMaintenance
+					b.release(w)
+				}
+			}
+			b.mu.Unlock()
+			return
+		}
+		writeHeld = true
+		defer func() {
+			if writeHeld {
+				b.endWrite()
+			}
+		}()
+	}
 	size := 0
 	for _, w := range group {
 		size += w.bytes
@@ -212,7 +288,11 @@ func (b *ingestBatcher) execute(group []*batchWork) {
 		b.mu.Unlock()
 		stage := &batchEffects{}
 		stages[i] = stage
-		telemetry.Catalog().RecordIngestQueueWait(w.ctx, float64(time.Since(w.queued).Microseconds())/1000)
+		queueWait := float64(time.Since(w.queued).Microseconds()) / 1000
+		telemetry.Catalog().RecordIngestQueueWait(w.ctx, queueWait)
+		if !b.reportQueue {
+			telemetry.Catalog().RecordSelfIngestDuration(w.ctx, "queue", "ok", queueWait)
+		}
 		if err := w.ctx.Err(); err != nil {
 			w.err = err
 			continue
@@ -221,7 +301,15 @@ func (b *ingestBatcher) execute(group []*batchWork) {
 		if b.failureVersion != nil {
 			ctx = context.WithValue(ctx, batchFailureContextKey{}, version)
 		}
+		writeStarted := time.Now()
 		w.err = w.run(context.WithValue(ctx, batchContextKey{}, stage))
+		if !b.reportQueue {
+			result := "ok"
+			if w.err != nil {
+				result = "error"
+			}
+			telemetry.Catalog().RecordSelfIngestDuration(ctx, "write", result, float64(time.Since(writeStarted).Microseconds())/1000)
+		}
 		if writeErr == nil {
 			writeErr = w.err
 		}
@@ -230,9 +318,40 @@ func (b *ingestBatcher) execute(group []*batchWork) {
 			flushCtx = context.WithValue(context.WithoutCancel(stage.flushCtx), batchContextKey{}, (*batchEffects)(nil))
 		}
 	}
+	// Trace-level sampling must decide and persist buffered spans before any
+	// request in the group is acknowledged. Multiple requests may contribute
+	// to the same trace, so prepare after all of them have been decoded.
+	prepared := make(map[detectorKey]struct{})
+	for _, stage := range stages {
+		if stage == nil {
+			continue
+		}
+		for key, prepare := range stage.prepare {
+			if _, ok := prepared[key]; ok {
+				continue
+			}
+			prepared[key] = struct{}{}
+			writeErr = errors.Join(writeErr, prepare())
+		}
+	}
 	// Flush even after an append error: earlier requests and partial rows may
 	// already have been appended. No export is acknowledged before this barrier.
+	flushStarted := time.Now()
 	flushErr := errors.Join(writeErr, b.flush(flushCtx, instrument))
+	if !b.reportQueue {
+		result := "ok"
+		if flushErr != nil {
+			result = "error"
+		}
+		telemetry.Catalog().RecordSelfIngestDuration(flushCtx, "flush", result, float64(time.Since(flushStarted).Microseconds())/1000)
+	}
+	if flushErr != nil {
+		flushErr = errors.Join(ErrIngestWrite, flushErr)
+	}
+	if b.beginWrite != nil {
+		b.endWrite()
+		writeHeld = false // side effects run after the durability barrier
+	}
 	live := false
 	for i, w := range group {
 		if stages[i] == nil {
@@ -281,9 +400,63 @@ func (b *ingestBatcher) Close(ctx context.Context) error {
 	}
 }
 
-func (p *Pipeline) Close(ctx context.Context) error { return p.batches.Close(ctx) }
+func (p *Pipeline) Close(ctx context.Context) error {
+	var batchErr error
+	if p.selfBatches != nil {
+		batchErr = p.selfBatches.Close(ctx)
+	}
+	batchErr = errors.Join(batchErr, p.batches.Close(ctx))
+	if batchErr != nil {
+		return batchErr
+	}
+	p.debounceMu.Lock()
+	var debounced []detectorKey
+	for key, timer := range p.debounce {
+		timer.Stop()
+		delete(p.debounce, key)
+		debounced = append(debounced, key)
+	}
+	timerFlushErr := p.timerFlushErr
+	telemetry.Catalog().SetDetectorDebounceDepth(0)
+	p.debounceMu.Unlock()
+	bufferErr := timerFlushErr
+	buffered := make(map[detectorKey]struct{})
+	p.traceBuffers.Range(func(k, _ any) bool {
+		key := k.(detectorKey)
+		buffered[key] = struct{}{}
+		bufferErr = errors.Join(bufferErr, p.flushBuffer(key.traceID, key.sessionID))
+		return true
+	})
+	for _, key := range debounced {
+		if _, ok := buffered[key]; ok {
+			continue
+		}
+		p.scheduleDetectorRun(key.traceID, key.sessionID)
+	}
+	p.lintMu.Lock()
+	if !p.lintClosed {
+		p.lintClosed = true
+		if p.lintQueue != nil {
+			close(p.lintQueue)
+		}
+	}
+	p.lintMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		p.detectors.close()
+		p.lintWorkers.Wait()
+		p.poolMetrics.close()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return bufferErr
+	case <-ctx.Done():
+		return errors.Join(bufferErr, ctx.Err())
+	}
+}
 
-func (p *Pipeline) submit(ctx context.Context, signal string, rows, size int, run func(context.Context) error) error {
+func (p *Pipeline) submit(ctx context.Context, signal string, rows, size int, immediate bool, run func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -292,29 +465,45 @@ func (p *Pipeline) submit(ctx context.Context, signal string, rows, size int, ru
 		return ErrIngestTooLarge
 	}
 	ctx = context.WithValue(ctx, sessionContextKey{}, ingestSession{p.store.ActiveSessionID(), p.store.ActiveSessionLabel()})
-	w, err := p.batches.enqueue(ctx, rows, size, run)
+	if immediate {
+		ctx = context.WithValue(ctx, immediateBatchKey{}, true)
+	}
+	batcher := p.batches
+	if immediate && p.selfBatches != nil {
+		batcher = p.selfBatches
+	}
+	w, err := batcher.enqueue(ctx, rows, size, run)
 	if err != nil {
 		p.rejected.Add(1)
 		telemetry.Catalog().RecordIngestRejected(ctx, signal, "batch_admission")
 		return err
 	}
-	return p.batches.wait(w)
+	err = batcher.wait(w)
+	if errors.Is(err, ErrIngestBusy) || errors.Is(err, ErrIngestMaintenance) {
+		p.rejected.Add(1)
+		reason := "processing_capacity"
+		if errors.Is(err, ErrIngestMaintenance) {
+			reason = "storage_maintenance"
+		}
+		telemetry.Catalog().RecordIngestRejected(ctx, signal, reason)
+	}
+	return err
 }
 
 func (p *Pipeline) IngestTraces(ctx context.Context, td ptrace.Traces) error {
 	size := (&ptrace.ProtoMarshaler{}).TracesSize(td)
 	p.filterTraces(td)
-	return p.submit(ctx, "traces", td.SpanCount(), size, func(ctx context.Context) error { return p.ingestTraces(ctx, td) })
+	return p.submit(ctx, "traces", td.SpanCount(), size, isTrustedSelfTelemetry(ctx) && p.isSelfTraces(td), func(ctx context.Context) error { return p.ingestTraces(ctx, td) })
 }
 func (p *Pipeline) IngestLogs(ctx context.Context, ld plog.Logs) error {
 	size := (&plog.ProtoMarshaler{}).LogsSize(ld)
 	p.filterLogs(ld)
-	return p.submit(ctx, "logs", ld.LogRecordCount(), size, func(ctx context.Context) error { return p.ingestLogs(ctx, ld) })
+	return p.submit(ctx, "logs", ld.LogRecordCount(), size, isTrustedSelfTelemetry(ctx) && p.isSelfLogs(ld), func(ctx context.Context) error { return p.ingestLogs(ctx, ld) })
 }
 func (p *Pipeline) IngestMetrics(ctx context.Context, md pmetric.Metrics) error {
 	size := (&pmetric.ProtoMarshaler{}).MetricsSize(md)
 	p.filterMetrics(md)
-	return p.submit(ctx, "metrics", md.DataPointCount(), size, func(ctx context.Context) error { return p.ingestMetrics(ctx, md) })
+	return p.submit(ctx, "metrics", md.DataPointCount(), size, isTrustedSelfTelemetry(ctx) && p.isSelfMetrics(md), func(ctx context.Context) error { return p.ingestMetrics(ctx, md) })
 }
 
 func (p *Pipeline) afterPersist(ctx context.Context, after func()) {

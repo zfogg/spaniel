@@ -146,7 +146,7 @@ func (d *DB) Prune(cfg RetentionConfig, activeID string) (res PruneResult, err e
 		}
 	}
 
-	err = d.withMaintenance(func(d *DB) error {
+	err = d.withRetentionMaintenance(func(d *DB) error {
 		if cfg.MaxAge > 0 {
 			q := d.namedQuery("RetentionHistoryByAge").DashboardPanelSample
 			cutoff := time.Now().Add(-min(cfg.MaxAge, dashboardSampleMaxAge)).UnixNano()

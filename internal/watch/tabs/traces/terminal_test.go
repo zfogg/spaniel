@@ -227,6 +227,28 @@ func TestSeededTraceSpanTerminal(t *testing.T) {
 	wait("Waterfall")
 	p.Send(tea.KeyMsg{Type: tea.KeyTab})
 	wait("individual spans")
+	wait("SELECT inventory (late)")
+	wait("SELECT orders")
+	waitSelected := func(name string) {
+		t.Helper()
+		deadline := time.Now().Add(6 * time.Second)
+		for {
+			view := snapshot()
+			for _, line := range strings.Split(view, "\n") {
+				if strings.Contains(line, "›") && strings.Contains(line, name) {
+					return
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("span %q was not selected:\n%s", name, view)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	p.Send(tea.KeyMsg{Type: tea.KeyHome})
+	waitSelected("SELECT inventory (late)")
+	p.Send(tea.KeyMsg{Type: tea.KeyDown})
+	waitSelected("SELECT orders")
 	capture("spans-list")
 	p.Send(enter)
 	wait("query deadline exceeded")

@@ -19,15 +19,15 @@ import (
 	"github.com/zfogg/spaniel/internal/telemetry"
 )
 
-// writeIngestError maps an ingest failure to an OTLP/HTTP status: a full
-// database is retryable (503), everything else is a 500.
+// writeIngestError maps capacity, shutdown and write-barrier failures to a
+// retryable OTLP/HTTP status. Unexpected failures remain 500.
 func writeIngestError(w http.ResponseWriter, err error) {
 	if errors.Is(err, ingestion.ErrIngestTooLarge) {
 		http.Error(w, "export exceeds configured request size", http.StatusRequestEntityTooLarge)
 		return
 	}
 
-	if storage.IsStorageFull(err) || errors.Is(err, ingestion.ErrIngestBusy) || errors.Is(err, ingestion.ErrIngestClosed) {
+	if storage.IsStorageFull(err) || errors.Is(err, ingestion.ErrIngestBusy) || errors.Is(err, ingestion.ErrIngestMaintenance) || errors.Is(err, ingestion.ErrIngestClosed) || errors.Is(err, ingestion.ErrIngestWrite) {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
@@ -96,7 +96,31 @@ func (h *HTTPReceiver) SetForwarder(f *forwarder.Forwarder) {
 	h.forwarder = f
 }
 
+func (h *HTTPReceiver) authorizedSelf(r *http.Request) bool {
+	auth := r.Header.Get("Authorization")
+	return r.Header.Get(telemetry.SelfTelemetryHeader) == "true" && strings.HasPrefix(auth, "Bearer ") && h.pipeline.IsSelfTelemetryToken(strings.TrimPrefix(auth, "Bearer "))
+}
+
+func (h *HTTPReceiver) rejectStopped(w http.ResponseWriter, r *http.Request) bool {
+	if h.pipeline.ExternalIntakeStopped() && !h.authorizedSelf(r) {
+		writeIngestError(w, ingestion.ErrIngestClosed)
+		return true
+	}
+	return false
+}
+
+func (h *HTTPReceiver) markTrustedSelf(r *http.Request) *http.Request {
+	if h.authorizedSelf(r) {
+		return r.WithContext(ingestion.WithTrustedSelfTelemetry(r.Context()))
+	}
+	return r
+}
+
 func (h *HTTPReceiver) HandleTraces(w http.ResponseWriter, r *http.Request) {
+	if h.rejectStopped(w, r) {
+		return
+	}
+	r = h.markTrustedSelf(r)
 	started, result, payloadBytes := time.Now(), "rejected", int64(0)
 	defer func() {
 		telemetry.Catalog().RecordReceive(r.Context(), "traces", result, payloadBytes, float64(time.Since(started).Microseconds())/1000)
@@ -143,6 +167,10 @@ func (h *HTTPReceiver) HandleTraces(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *HTTPReceiver) HandleLogs(w http.ResponseWriter, r *http.Request) {
+	if h.rejectStopped(w, r) {
+		return
+	}
+	r = h.markTrustedSelf(r)
 	started, result, payloadBytes := time.Now(), "rejected", int64(0)
 	defer func() {
 		telemetry.Catalog().RecordReceive(r.Context(), "logs", result, payloadBytes, float64(time.Since(started).Microseconds())/1000)
@@ -189,6 +217,10 @@ func (h *HTTPReceiver) HandleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *HTTPReceiver) HandleMetrics(w http.ResponseWriter, r *http.Request) {
+	if h.rejectStopped(w, r) {
+		return
+	}
+	r = h.markTrustedSelf(r)
 	started, result, payloadBytes := time.Now(), "rejected", int64(0)
 	defer func() {
 		telemetry.Catalog().RecordReceive(r.Context(), "metrics", result, payloadBytes, float64(time.Since(started).Microseconds())/1000)

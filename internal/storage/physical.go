@@ -99,6 +99,10 @@ func (d *DB) rewritePhysicalLocked() (err error) {
 	if d.path == "" || d.path == ":memory:" {
 		return nil
 	}
+	if err := d.pauseIngestion(d.gorm.Statement.Context); err != nil {
+		return err
+	}
+	defer d.resumeIngestion()
 	var dataBytes int64
 	b := d.batcher
 	if b != nil {
@@ -304,11 +308,15 @@ func (d *DB) PrunePhysical(cfg RetentionConfig, activeID string) (res PruneResul
 		}
 		fraction = min(0.5, max(0.1, fraction))
 		n := 0
+		if err = d.pauseIngestion(d.gorm.Statement.Context); err != nil {
+			return res, err
+		}
 		err = d.withMaintenanceLocked(func(isolated *DB) error {
 			var e error
 			n, e = isolated.deleteOldestTelemetryBatch(activeID, -fraction)
 			return e
 		})
+		d.resumeIngestion()
 		res.DeletedBySize += n
 		if err != nil {
 			return res, err

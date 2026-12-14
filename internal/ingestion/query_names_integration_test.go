@@ -175,7 +175,7 @@ func TestStorageQueryNameBufferedSamplerAuditsLateSpans(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.SetActiveSession(session.ID, session.Label)
-	p := NewPipelineWithSampler(db, ws.NewHub(), NewSampler(100000, KeepNPlusOne))
+	p := closeTestPipeline(t, NewPipelineWithSampler(db, ws.NewHub(), NewSampler(100000, KeepNPlusOne)))
 	if !p.sampler.NeedsBuffer() {
 		t.Fatal("test must exercise buffered sampling")
 	}

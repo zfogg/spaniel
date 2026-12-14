@@ -28,7 +28,7 @@ func TestTimeoutDetectorSessionIsolationAndLateSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	hub := ws.NewHub()
-	p := NewPipeline(db, hub)
+	p := testPipeline(t, db, hub)
 	// The session changes before queued work executes. Its key must retain A.
 	db.SetActiveSession(b.ID, b.Label)
 	p.scheduleDetectorRun("same-trace", a.ID)

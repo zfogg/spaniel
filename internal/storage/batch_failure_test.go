@@ -39,6 +39,39 @@ func TestBatcherFailureSurvivesBackgroundFlush(t *testing.T) {
 	}
 }
 
+func TestBatcherRecreationReportsAppenderCloseFailure(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	b := db.batcher
+	close(b.stop)
+	<-b.done
+	b.stop, b.done = make(chan struct{}), make(chan struct{})
+	defer func() { go b.loop() }()
+	if err := db.withMaintenance(func(d *DB) error {
+		return d.gorm.Exec("CREATE UNIQUE INDEX test_recreate_log_body ON logs(body)").Error
+	}); err != nil {
+		t.Fatal(err)
+	}
+	version := db.BatchFailureVersion()
+	for range 2 {
+		if err := db.AppendLog(&Log{Body: "duplicate on recreate", Attributes: `{}`}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.mu.Lock()
+	b.recreateLocked("logs")
+	b.mu.Unlock()
+	if err := db.FlushBatch(); err == nil || !strings.Contains(err.Error(), "close appender") {
+		t.Fatalf("recreation close failure was not reported: %v", err)
+	}
+	if err := db.FlushBatchSince(version); err == nil || !strings.Contains(err.Error(), "close appender") {
+		t.Fatalf("another flush hid the recreation close failure: %v", err)
+	}
+}
+
 func TestBatcherMaintenanceCloseFailureReachesAcknowledgment(t *testing.T) {
 	db, err := Open(":memory:")
 	if err != nil {
@@ -96,6 +129,16 @@ func TestBatcherMaintenanceReopenFailureReachesAcknowledgment(t *testing.T) {
 	}
 	if err := db.FlushBatchSince(version); err == nil {
 		t.Fatal("missing appender was acknowledged successfully")
+	}
+	version = db.BatchFailureVersion()
+	if err := db.AppendLog(&Log{Body: "unavailable", Attributes: `{}`}); err == nil || !strings.Contains(err.Error(), "reopen appender for logs") {
+		t.Fatalf("recreation did not report the native reopen error: %v", err)
+	}
+	if err := db.FlushBatch(); err == nil {
+		t.Fatal("expected another flush to observe the reopen failure")
+	}
+	if err := db.FlushBatchSince(version); err == nil || !strings.Contains(err.Error(), "reopen appender for logs") {
+		t.Fatalf("recreation reopen failure did not reach the flush barrier: %v", err)
 	}
 	if err := db.withMaintenance(func(d *DB) error {
 		return d.gorm.Exec("ALTER TABLE test_logs_paused RENAME TO logs").Error

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"time"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -26,23 +27,20 @@ import (
 	"github.com/zfogg/spaniel/internal/telemetry"
 )
 
-// ingestGRPCError maps an ingest failure to a gRPC status: a full database is
-// retryable (RESOURCE_EXHAUSTED); everything else passes through (Unknown).
+// ingestGRPCError maps capacity, shutdown and write-barrier failures to
+// retryable gRPC statuses; unexpected errors pass through (Unknown).
 func ingestGRPCError(err error) error {
 	if errors.Is(err, ingestion.ErrIngestTooLarge) {
 		return status.Error(codes.ResourceExhausted, "export exceeds configured request size")
 	}
-	if errors.Is(err, ingestion.ErrIngestBusy) {
+	if errors.Is(err, ingestion.ErrIngestBusy) || errors.Is(err, ingestion.ErrIngestMaintenance) || storage.IsStorageFull(err) {
 		retry, detailErr := status.New(codes.ResourceExhausted, err.Error()).WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(time.Second)})
 		if detailErr != nil {
 			return status.Error(codes.Unavailable, err.Error())
 		}
 		return retry.Err()
 	}
-	if storage.IsStorageFull(err) {
-		return status.Error(codes.ResourceExhausted, err.Error())
-	}
-	if errors.Is(err, ingestion.ErrIngestClosed) {
+	if errors.Is(err, ingestion.ErrIngestClosed) || errors.Is(err, ingestion.ErrIngestWrite) {
 		return status.Error(codes.Unavailable, err.Error())
 	}
 	return err
@@ -64,6 +62,22 @@ func NewGRPCReceiver(pipeline *ingestion.Pipeline, opts ...grpc.ServerOption) *G
 }
 
 type selfTelemetryContextKey struct{}
+
+func authorizedSelfTelemetry(ctx context.Context, p *ingestion.Pipeline) bool {
+	if !isSelfTelemetryContext(ctx) {
+		return false
+	}
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return false
+	}
+	for _, auth := range md.Get("authorization") {
+		if strings.HasPrefix(auth, "Bearer ") && p.IsSelfTelemetryToken(strings.TrimPrefix(auth, "Bearer ")) {
+			return true
+		}
+	}
+	return false
+}
 
 // filteredOTLPStatsHandler avoids tracing Spaniel's own OTLP exporter RPCs.
 // otelgrpc.Filter cannot inspect the RPC context, so it cannot see exporter
@@ -139,6 +153,13 @@ type traceServer struct {
 }
 
 func (s *traceServer) Export(ctx context.Context, req ptraceotlp.ExportRequest) (ptraceotlp.ExportResponse, error) {
+	self := authorizedSelfTelemetry(ctx, s.pipeline)
+	if s.pipeline.ExternalIntakeStopped() && !self {
+		return ptraceotlp.NewExportResponse(), ingestGRPCError(ingestion.ErrIngestClosed)
+	}
+	if self {
+		ctx = ingestion.WithTrustedSelfTelemetry(ctx)
+	}
 	if err := s.pipeline.IngestTraces(ctx, req.Traces()); err != nil {
 		telemetry.Catalog().RecordIngestRejected(ctx, "traces", "ingest_error")
 		logOTLPIngestFailure(ctx, "traces", err)
@@ -154,6 +175,13 @@ type logServer struct {
 }
 
 func (s *logServer) Export(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	self := authorizedSelfTelemetry(ctx, s.pipeline)
+	if s.pipeline.ExternalIntakeStopped() && !self {
+		return plogotlp.NewExportResponse(), ingestGRPCError(ingestion.ErrIngestClosed)
+	}
+	if self {
+		ctx = ingestion.WithTrustedSelfTelemetry(ctx)
+	}
 	if err := s.pipeline.IngestLogs(ctx, req.Logs()); err != nil {
 		telemetry.Catalog().RecordIngestRejected(ctx, "logs", "ingest_error")
 		logOTLPIngestFailure(ctx, "logs", err)
@@ -169,6 +197,13 @@ type metricServer struct {
 }
 
 func (s *metricServer) Export(ctx context.Context, req pmetricotlp.ExportRequest) (pmetricotlp.ExportResponse, error) {
+	self := authorizedSelfTelemetry(ctx, s.pipeline)
+	if s.pipeline.ExternalIntakeStopped() && !self {
+		return pmetricotlp.NewExportResponse(), ingestGRPCError(ingestion.ErrIngestClosed)
+	}
+	if self {
+		ctx = ingestion.WithTrustedSelfTelemetry(ctx)
+	}
 	if err := s.pipeline.IngestMetrics(ctx, req.Metrics()); err != nil {
 		telemetry.Catalog().RecordIngestRejected(ctx, "metrics", "ingest_error")
 		logOTLPIngestFailure(ctx, "metrics", err)

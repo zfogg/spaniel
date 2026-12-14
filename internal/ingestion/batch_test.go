@@ -230,11 +230,64 @@ func TestSharedBatchFailuresReachEveryExporter(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, w := range work {
-				if err := awaitBatch(t, b, w); !errors.Is(err, failure) {
-					t.Fatalf("false success: %v", err)
+				err := awaitBatch(t, b, w)
+				if !errors.Is(err, failure) || !errors.Is(err, ErrIngestWrite) {
+					t.Fatalf("write failure not retryable or cause lost: %v", err)
 				}
 			}
 		})
+	}
+}
+
+func TestSharedBatchRejectsWhilePhysicalRewriteOwnsStorage(t *testing.T) {
+	b := newIngestBatcher(func(context.Context, bool) error {
+		t.Error("rejected group flushed")
+		return nil
+	}, func() { t.Error("rejected group published") })
+	b.beginWrite = func() bool { return false }
+	b.endWrite = func() { t.Error("unacquired write gate released") }
+	b.window = time.Hour
+	w, err := b.enqueue(t.Context(), 1, 1, func(context.Context) error {
+		t.Error("rejected group executed")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitBatch(t, b, w); !errors.Is(err, ErrIngestMaintenance) {
+		t.Fatalf("rewrite rejection = %v, want retryable maintenance", err)
+	}
+}
+
+func TestSamplePreparationFailureRejectsSharedBatch(t *testing.T) {
+	failure := errors.New("disk full while flushing sampled trace")
+	flushed := false
+	b := newIngestBatcher(func(context.Context, bool) error { flushed = true; return nil }, func() {})
+	b.window = time.Hour
+	var work []*batchWork
+	for i := 0; i < 2; i++ {
+		w, err := b.enqueue(t.Context(), 1, 1, func(ctx context.Context) error {
+			effects(ctx).prepare = map[detectorKey]func() error{{"trace", "session"}: func() error { return failure }}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		work = append(work, w)
+	}
+	if err := b.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range work {
+		if err := awaitBatch(t, b, w); !errors.Is(err, failure) {
+			t.Fatalf("acknowledged failed sampling preparation: %v", err)
+		}
+	}
+	if !flushed {
+		t.Fatal("partial writes were not flushed after the error")
 	}
 }
 

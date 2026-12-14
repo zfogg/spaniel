@@ -137,6 +137,49 @@ func (d *DB) withMaintenance(fn func(*DB) error) error {
 	return d.withMaintenanceLocked(fn)
 }
 
+// Retention can hold appenders for an extended rewrite. Exclude new ingestion
+// groups while allowing a group already writing to finish before it starts.
+func (d *DB) withRetentionMaintenance(fn func(*DB) error) error {
+	d.maintenanceMu.Lock()
+	defer d.maintenanceMu.Unlock()
+	if err := d.pauseIngestion(d.gorm.Statement.Context); err != nil {
+		return err
+	}
+	defer d.resumeIngestion()
+	return d.withMaintenanceLocked(fn)
+}
+
+func (d *DB) pauseIngestion(ctx context.Context) error {
+	d.ingestionPause.Add(1)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			d.ingestionPause.Add(-1)
+			return err
+		}
+		if d.ingestionMu.TryLock() {
+			if err := ctx.Err(); err != nil {
+				d.ingestionMu.Unlock()
+				d.ingestionPause.Add(-1)
+				return err
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			d.ingestionPause.Add(-1)
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (d *DB) resumeIngestion() {
+	d.ingestionMu.Unlock()
+	d.ingestionPause.Add(-1)
+}
+
 func (d *DB) withMaintenanceLocked(fn func(*DB) error) error {
 	telemetry.Catalog().SetStorageMaintenanceInFlight(1)
 	defer telemetry.Catalog().SetStorageMaintenanceInFlight(0)

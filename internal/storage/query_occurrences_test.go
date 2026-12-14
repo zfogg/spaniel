@@ -33,6 +33,27 @@ func TestQueryOccurrencesSkipsMalformedAttributes(t *testing.T) {
 	}
 }
 
+func TestDetectionBatchReadScopesAndOrdersTraces(t *testing.T) {
+	d := openTestDB(t)
+	for _, s := range []*Span{
+		{TraceID: "a", SpanID: "a2", SessionID: "one", StartNs: 2, Attributes: "{}", Resource: "{}"},
+		{TraceID: "a", SpanID: "a1", SessionID: "one", StartNs: 1, Attributes: "{}", Resource: "{}"},
+		{TraceID: "b", SpanID: "b1", SessionID: "one", StartNs: 3, Attributes: "{}", Resource: "{}"},
+		{TraceID: "a", SpanID: "other", SessionID: "two", StartNs: 0, Attributes: "{}", Resource: "{}"},
+	} {
+		if err := d.InsertSpan(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spans, err := d.GetTracesInSessionForDetection([]string{"a", "b"}, "one")
+	if err != nil || len(spans) != 3 {
+		t.Fatalf("got %d spans: %v", len(spans), err)
+	}
+	if spans[0].SpanID != "a1" || spans[1].SpanID != "a2" || spans[2].SpanID != "b1" {
+		t.Fatalf("unexpected order or session: %#v", spans)
+	}
+}
+
 func TestSessionQueryOccurrencesScopePaginationAndRetransmits(t *testing.T) {
 	d := openTestDB(t)
 	fp := "sequel:v1:postgresql:" + strings.Repeat("a", 64)

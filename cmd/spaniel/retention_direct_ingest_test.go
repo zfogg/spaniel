@@ -76,25 +76,33 @@ func testPhysicalPruningDirectOTLP(t *testing.T, requireLowWater bool) {
 			checkStorageGuard(db, policy)
 		}()
 		// Requests use the real receiver and acknowledgment/flush pipeline while
-		// the real file is replaced, with no collector or retry proxy in between.
+		// the real file is replaced. Retryable maintenance responses are retried
+		// directly, without a collector or proxy hiding timeouts or other errors.
 		at := time.Now().UnixNano()
 		for signal, payload := range map[string]string{
 			"traces":  fmt.Sprintf(`{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"direct-prune"}}]},"scopeSpans":[{"spans":[{"traceId":"%032x","spanId":"%016x","name":"newest","startTimeUnixNano":"%d","endTimeUnixNano":"%d"}]}]}]}`, phase+10000, phase+10000, at, at+1),
 			"logs":    fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"%d","body":{"stringValue":"newest-prune-probe"}}]}]}]}`, at),
 			"metrics": fmt.Sprintf(`{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"newest_prune_probe","gauge":{"dataPoints":[{"timeUnixNano":"%d","asDouble":1}]}}]}]}]}`, at),
 		} {
-			started := time.Now()
-			resp, err := client.Post(server.URL+"/v1/"+signal, "application/json", bytes.NewBufferString(payload))
-			maxLatency = max(maxLatency, time.Since(started))
-			if err != nil {
-				<-done
-				t.Fatalf("phase=%d signal=%s: %v", phase, signal, err)
-			}
-			body, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				<-done
-				t.Fatalf("phase=%d signal=%s status=%d body=%s", phase, signal, resp.StatusCode, body)
+			deadline := time.Now().Add(45 * time.Second)
+			for {
+				started := time.Now()
+				resp, err := client.Post(server.URL+"/v1/"+signal, "application/json", bytes.NewBufferString(payload))
+				maxLatency = max(maxLatency, time.Since(started))
+				if err != nil {
+					<-done
+					t.Fatalf("phase=%d signal=%s: %v", phase, signal, err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					break
+				}
+				if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" || time.Now().After(deadline) {
+					<-done
+					t.Fatalf("phase=%d signal=%s status=%d body=%s", phase, signal, resp.StatusCode, body)
+				}
+				time.Sleep(time.Second)
 			}
 			accepted++
 		}

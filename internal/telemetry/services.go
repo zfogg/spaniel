@@ -3,12 +3,15 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -58,6 +61,7 @@ func (s serviceSpan) Attributes() []attribute.KeyValue { return s.attrs }
 type serviceSpanExporter struct{ sdktrace.SpanExporter }
 
 func (e serviceSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	started := time.Now()
 	routed := make([]sdktrace.ReadOnlySpan, len(spans))
 	resources := map[*resource.Resource]*resource.Resource{}
 	for i, span := range spans {
@@ -84,7 +88,18 @@ func (e serviceSpanExporter) ExportSpans(ctx context.Context, spans []sdktrace.R
 		}
 		routed[i] = serviceSpan{span, res, attrs}
 	}
-	return e.SpanExporter.ExportSpans(ctx, routed)
+	err := e.SpanExporter.ExportSpans(ctx, routed)
+	result := "ok"
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded:
+		result = "deadline"
+	case errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled:
+		result = "canceled"
+	case err != nil:
+		result = "error"
+	}
+	Catalog().RecordSelfIngestDuration(ctx, "trace_export", result, float64(time.Since(started).Microseconds())/1000)
+	return err
 }
 
 type serviceMetricExporter struct{ sdkmetric.Exporter }

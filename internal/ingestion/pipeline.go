@@ -2,6 +2,9 @@ package ingestion
 
 import (
 	"context"
+	"crypto/subtle"
+	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,24 +28,30 @@ import (
 )
 
 type Pipeline struct {
-	policy   atomic.Pointer[ingestPolicy]
-	filtered atomic.Int64
-	rejected atomic.Int64
-	batches  *ingestBatcher
-	store    *storage.DB
-	hub      *ws.Hub
-	tp       *throughputCounter
-	sampler  *Sampler
-	limiter  *SourceLimiter
+	policy         atomic.Pointer[ingestPolicy]
+	filtered       atomic.Int64
+	rejected       atomic.Int64
+	externalClosed atomic.Bool
+	selfToken      string
+	batches        *ingestBatcher
+	selfBatches    *ingestBatcher
+	store          *storage.DB
+	hub            *ws.Hub
+	tp             *throughputCounter
+	sampler        *Sampler
+	limiter        *SourceLimiter
 
 	debounce      map[detectorKey]*time.Timer
 	debounceMu    sync.Mutex
+	timerFlushErr error // first timer failure, protected by debounceMu
 	traceBuffers  sync.Map
 	traceBufferMu sync.Mutex
-	// Linting and post-ingest detectors are best-effort diagnostics. Bound
-	// their concurrency so an OTLP burst cannot create one DB-blocked goroutine
-	// per span/trace and retain gigabytes of request state.
-	lintSlots    chan struct{}
+	// Bound diagnostic work and apply backpressure instead of discarding lints
+	// or retaining an unbounded goroutine and span payload for each arrival.
+	lintQueue    chan *storage.Span
+	lintWorkers  sync.WaitGroup
+	lintMu       sync.Mutex
+	lintClosed   bool
 	detectors    detectorQueue
 	redeliveries redeliveryDetector
 
@@ -61,8 +70,30 @@ type Pipeline struct {
 	liveNotify         func()
 }
 
+// StopExternalIntake rejects new receiver calls while allowing the internal
+// self-telemetry exporter to finish before the pipeline is drained.
+func (p *Pipeline) StopExternalIntake() {
+	p.externalClosed.Store(true)
+	if p.batches != nil {
+		p.batches.expedite()
+	}
+	if p.selfBatches != nil {
+		p.selfBatches.expedite()
+	}
+}
+
+func (p *Pipeline) ExternalIntakeStopped() bool { return p.externalClosed.Load() }
+
+// SetSelfTelemetryToken is called before receivers start.
+func (p *Pipeline) SetSelfTelemetryToken(token string) { p.selfToken = token }
+
+func (p *Pipeline) IsSelfTelemetryToken(token string) bool {
+	return p.selfToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(p.selfToken)) == 1
+}
+
 const (
 	maxConcurrentLinters   = 2
+	lintBatchSize          = 64
 	maxConcurrentDetectors = 2
 )
 
@@ -149,7 +180,6 @@ func NewPipelineFull(store *storage.DB, hub *ws.Hub, s *Sampler, lim *SourceLimi
 		sampler:      s,
 		limiter:      lim,
 		debounce:     make(map[detectorKey]*time.Timer),
-		lintSlots:    make(chan struct{}, maxConcurrentLinters),
 		tracer:       telemetry.Tracer("ingestion"),
 		metricSeries: newMetricSeriesLimiter(storage.MetricSeriesLimit),
 	}
@@ -160,6 +190,16 @@ func NewPipelineFull(store *storage.DB, hub *ws.Hub, s *Sampler, lim *SourceLimi
 	}
 	p.batches = newIngestBatcher(p.flush, p.notifyLiveState)
 	p.batches.failureVersion = store.BatchFailureVersion
+	p.batches.beginWrite = store.TryBeginIngestion
+	p.batches.endWrite = store.EndIngestion
+	// Self exports use a separately bounded lane: external post-commit
+	// diagnostics can block on their own bounded queues, but must not prevent
+	// the exporter from reaching its storage barrier.
+	p.selfBatches = newIngestBatcher(p.flush, p.notifyLiveState)
+	p.selfBatches.reportQueue = false
+	p.selfBatches.failureVersion = store.BatchFailureVersion
+	p.selfBatches.beginWrite = store.TryBeginIngestion
+	p.selfBatches.endWrite = store.EndIngestion
 	return p
 }
 
@@ -202,7 +242,7 @@ func (p *Pipeline) flush(ctx context.Context, instrument bool) error {
 		trace.WithAttributes(attribute.String("db.system.name", "duckdb")),
 	)
 	defer span.End()
-	if err := p.classifyFlush(p.store.FlushBatch()); err != nil {
+	if err := p.classifyFlush(p.flushStore(ctx)); err != nil {
 		telemetry.Catalog().RecordFlush(ctx, "error", float64(time.Since(started).Microseconds())/1000)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
@@ -372,8 +412,18 @@ func (p *Pipeline) ingestTraces(ctx context.Context, traces ptrace.Traces) error
 				}
 
 				if !self && p.sampler.NeedsBuffer() {
-					p.bufferSpan(s.TraceID, s, events, links)
-					p.afterPersist(ctx, func() { p.scheduleDetectors(s.TraceID, s.SessionID) })
+					if err := p.bufferSpan(s.TraceID, s, events, links); err != nil {
+						return err
+					}
+					if stage := effects(ctx); stage != nil {
+						if stage.prepare == nil {
+							stage.prepare = make(map[detectorKey]func() error)
+						}
+						key := detectorKey{s.TraceID, s.SessionID}
+						stage.prepare[key] = func() error { return p.prepareBuffer(key.traceID, key.sessionID, stage) }
+					} else if err := p.flushBuffer(s.TraceID, s.SessionID); err != nil {
+						return err
+					}
 					continue
 				}
 
@@ -668,6 +718,11 @@ func (p *Pipeline) scheduleDetectors(traceID, sessionID string) {
 	defer p.debounceMu.Unlock()
 	if old := p.debounce[key]; old != nil {
 		old.Stop()
+	} else if len(p.debounce) >= maxPendingDetectors {
+		// Apply bounded backpressure instead of silently discarding analysis.
+		// Holding debounceMu also bounds timer callbacks waiting to enqueue.
+		p.scheduleDetectorRun(traceID, sessionID)
+		return
 	}
 	// A timer that has already fired must not delete or run a newer timer.
 	var timer *time.Timer
@@ -677,15 +732,22 @@ func (p *Pipeline) scheduleDetectors(traceID, sessionID string) {
 			p.debounceMu.Unlock()
 			return
 		}
-		delete(p.debounce, key)
-		p.debounceMu.Unlock()
 		if p.sampler.NeedsBuffer() {
-			p.flushBuffer(traceID, sessionID)
+			if err := p.flushBuffer(traceID, sessionID); err != nil {
+				if p.timerFlushErr == nil {
+					p.timerFlushErr = fmt.Errorf("tail-sampling timer flush for trace %s: %w", traceID, err)
+				}
+				slog.Error("tail-sampling timer flush failed", "trace_id", traceID, "session_id", sessionID, "error", err)
+			}
 		} else {
 			p.scheduleDetectorRun(traceID, sessionID)
 		}
+		delete(p.debounce, key)
+		telemetry.Catalog().SetDetectorDebounceDepth(len(p.debounce))
+		p.debounceMu.Unlock()
 	})
 	p.debounce[key] = timer
+	telemetry.Catalog().SetDetectorDebounceDepth(len(p.debounce))
 }
 
 const maxBufferSpansPerTrace = 10_000
@@ -710,7 +772,7 @@ type traceBuffer struct {
 	services map[string]struct{}
 }
 
-func (p *Pipeline) bufferSpan(traceID string, s *storage.Span, events []*storage.SpanEvent, links []*storage.SpanLink) {
+func (p *Pipeline) bufferSpan(traceID string, s *storage.Span, events []*storage.SpanEvent, links []*storage.SpanLink) error {
 	p.traceBufferMu.Lock()
 	defer p.traceBufferMu.Unlock()
 	val, _ := p.traceBuffers.LoadOrStore(detectorKey{traceID, s.SessionID}, &traceBuffer{services: map[string]struct{}{}})
@@ -718,18 +780,23 @@ func (p *Pipeline) bufferSpan(traceID string, s *storage.Span, events []*storage
 	buf.mu.Lock()
 	defer buf.mu.Unlock()
 	if len(buf.entries) >= maxBufferSpansPerTrace {
-		return // fail open: buffer cap reached, drop this span from buffer
+		return ErrIngestBusy
 	}
 	buf.entries = append(buf.entries, &pendingSpan{span: s, events: events, links: links})
 	buf.services[s.ServiceName] = struct{}{}
+	return nil
 }
 
-func (p *Pipeline) flushBuffer(traceID, sessionID string) {
+func (p *Pipeline) flushBuffer(traceID, sessionID string) error {
+	return p.prepareBuffer(traceID, sessionID, nil)
+}
+
+func (p *Pipeline) prepareBuffer(traceID, sessionID string, stage *batchEffects) error {
 	p.traceBufferMu.Lock()
 	val, ok := p.traceBuffers.LoadAndDelete(detectorKey{traceID, sessionID})
 	if !ok {
 		p.traceBufferMu.Unlock()
-		return
+		return nil
 	}
 	buf := val.(*traceBuffer)
 	buf.mu.Lock()
@@ -739,7 +806,7 @@ func (p *Pipeline) flushBuffer(traceID, sessionID string) {
 	p.traceBufferMu.Unlock()
 
 	if len(entries) == 0 {
-		return
+		return nil
 	}
 
 	spans := make([]*storage.Span, len(entries))
@@ -762,89 +829,126 @@ func (p *Pipeline) flushBuffer(traceID, sessionID string) {
 
 	if !p.sampler.DecideTrace(spans, len(issues) > 0, serviceP95) {
 		p.sampler.Counters.bumpSpans(int64(len(entries)))
-		return
+		return nil
 	}
 
 	// Accept: store all spans.
 	var accepted []*pendingSpan
 	for _, e := range entries {
 		if err := p.store.AppendSpan(e.span); err != nil {
-			continue
+			return err
 		}
 		p.tp.addSpans(1)
 		if len(e.events) > 0 {
-			_ = p.store.AppendSpanEvents(e.events)
+			if err := p.store.AppendSpanEvents(e.events); err != nil {
+				return err
+			}
 		}
 		if len(e.links) > 0 {
-			_ = p.store.AppendSpanLinks(e.links)
+			if err := p.store.AppendSpanLinks(e.links); err != nil {
+				return err
+			}
 		}
 		accepted = append(accepted, e)
 	}
 
-	// This runs in a debounce callback rather than an ingest request, so flush
-	// the appended spans here to make them durable and queryable.
-	if err := p.classifyFlush(p.store.FlushBatch()); err != nil {
-		return
-	}
-	for _, e := range accepted {
-		sp := e.span // capture for goroutine closure
-		p.scheduleLint(sp)
-		spanRow := &ws.SelfSpanPayload{
-			TraceID: sp.TraceID, SpanID: sp.SpanID, ParentSpanID: sp.ParentSpanID,
-			ServiceName: sp.ServiceName, Name: sp.Name, Kind: sp.Kind,
-			StartNs: sp.StartNs, EndNs: sp.EndNs, DurationNs: sp.EndNs - sp.StartNs,
-			StatusCode: sp.StatusCode, StatusMessage: sp.StatusMessage,
-			Attributes: sp.Attributes, Resource: sp.Resource,
-			SessionID: sp.SessionID, SessionLabel: sp.SessionLabel, ReceivedAt: sp.ReceivedAt,
-			Events: asAnySlice(e.events), Links: asAnySlice(e.links),
+	// A shared ingest group has one durability barrier for every trace. Only
+	// publish its effects after that barrier succeeds.
+	if stage == nil {
+		if err := p.classifyFlush(p.store.FlushBatch()); err != nil {
+			return err
 		}
-		var traceRow *ws.SelfTracePayload
-		if sp.ParentSpanID == "" {
-			traceRow = &ws.SelfTracePayload{
-				TraceID: sp.TraceID, ServiceName: sp.ServiceName, Name: sp.Name,
-				Attributes: sp.Attributes, StatusCode: sp.StatusCode,
+	}
+	publish := func() {
+		for _, e := range accepted {
+			sp := e.span // capture for goroutine closure
+			p.scheduleLint(sp)
+			spanRow := &ws.SelfSpanPayload{
+				TraceID: sp.TraceID, SpanID: sp.SpanID, ParentSpanID: sp.ParentSpanID,
+				ServiceName: sp.ServiceName, Name: sp.Name, Kind: sp.Kind,
 				StartNs: sp.StartNs, EndNs: sp.EndNs, DurationNs: sp.EndNs - sp.StartNs,
-				SessionID: sp.SessionID, SessionLabel: sp.SessionLabel,
-				SpanCount: 1, IssueKinds: []string{},
+				StatusCode: sp.StatusCode, StatusMessage: sp.StatusMessage,
+				Attributes: sp.Attributes, Resource: sp.Resource,
+				SessionID: sp.SessionID, SessionLabel: sp.SessionLabel, ReceivedAt: sp.ReceivedAt,
+				Events: asAnySlice(e.events), Links: asAnySlice(e.links),
 			}
+			var traceRow *ws.SelfTracePayload
+			if sp.ParentSpanID == "" {
+				traceRow = &ws.SelfTracePayload{
+					TraceID: sp.TraceID, ServiceName: sp.ServiceName, Name: sp.Name,
+					Attributes: sp.Attributes, StatusCode: sp.StatusCode,
+					StartNs: sp.StartNs, EndNs: sp.EndNs, DurationNs: sp.EndNs - sp.StartNs,
+					SessionID: sp.SessionID, SessionLabel: sp.SessionLabel,
+					SpanCount: 1, IssueKinds: []string{},
+				}
+			}
+			p.hub.Broadcast(ws.NewSpanEvent(&ws.SpanPayload{
+				TraceID:     e.span.TraceID,
+				SpanID:      e.span.SpanID,
+				ServiceName: e.span.ServiceName,
+				Name:        e.span.Name,
+				DurationNs:  e.span.EndNs - e.span.StartNs,
+				StatusCode:  e.span.StatusCode,
+				SessionID:   e.span.SessionID,
+				Row:         spanRow,
+				Trace:       traceRow,
+			}))
 		}
-		p.hub.Broadcast(ws.NewSpanEvent(&ws.SpanPayload{
-			TraceID:     e.span.TraceID,
-			SpanID:      e.span.SpanID,
-			ServiceName: e.span.ServiceName,
-			Name:        e.span.Name,
-			DurationNs:  e.span.EndNs - e.span.StartNs,
-			StatusCode:  e.span.StatusCode,
-			SessionID:   e.span.SessionID,
-			Row:         spanRow,
-			Trace:       traceRow,
-		}))
+		p.notifyLiveState()
+		// The inline N+1 result only decides sampling. Analyze the persisted tree
+		// once for all findings, including across earlier accepted batches.
+		if len(accepted) > 0 {
+			p.scheduleDetectorRun(traceID, sessionID)
+		}
 	}
-	p.notifyLiveState()
-	// The inline N+1 result only decides sampling. Analyze the persisted tree
-	// once for all findings, including across earlier accepted batches.
-	if len(accepted) > 0 {
-		p.scheduleDetectorRun(traceID, sessionID)
+	if stage != nil {
+		stage.after = append(stage.after, publish)
+	} else {
+		publish()
 	}
+	return nil
 }
 
 func (p *Pipeline) scheduleLint(s *storage.Span) {
-	select {
-	case p.lintSlots <- struct{}{}:
-		goroutine.Go(func() {
-			defer func() { <-p.lintSlots }()
-			linter.LintSpan(s, s.SessionID, p.store, p.tracer)
-		}, "subsystem", "linter")
-	default:
-		// Do not delay or retain an ingest request for best-effort linting.
+	p.lintMu.Lock()
+	defer p.lintMu.Unlock()
+	if p.lintClosed {
+		return
 	}
+	if p.lintQueue == nil {
+		p.lintQueue = make(chan *storage.Span, 1024)
+		for range maxConcurrentLinters {
+			p.lintWorkers.Add(1)
+			goroutine.Go(func() {
+				defer p.lintWorkers.Done()
+				for first := range p.lintQueue {
+					spans := []*storage.Span{first}
+				collect:
+					for len(spans) < lintBatchSize {
+						select {
+						case span, ok := <-p.lintQueue:
+							if !ok {
+								break collect
+							}
+							spans = append(spans, span)
+						default:
+							break collect
+						}
+					}
+					telemetry.AdjustLintQueue(-int64(len(spans)))
+					linter.LintSpans(spans, p.store, p.tracer)
+				}
+			}, "subsystem", "linter")
+		}
+	}
+	// Keep the lock through the send so Close cannot close the queue while an
+	// accepted span is being admitted. Workers do not need this lock to drain.
+	telemetry.AdjustLintQueue(1)
+	p.lintQueue <- s
 }
 
 func (p *Pipeline) scheduleDetectorRun(traceID, sessionID string) {
-	p.detectors.enqueue(detectorKey{traceID, sessionID}, func(key detectorKey) {
-		runDetectors(key.traceID, key.sessionID, p.store, p.hub, p.tracer)
-		p.runRedeliveryDetector(key.traceID, key.sessionID)
-	})
+	p.detectors.enqueue(detectorKey{traceID, sessionID}, p.runDetectorBatch)
 }
 
 func serviceNameFromAttrs(attrs pcommon.Map) string {

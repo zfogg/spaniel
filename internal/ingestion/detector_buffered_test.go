@@ -20,7 +20,7 @@ func TestBufferedSamplingRunsSessionScopedDetectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := NewPipelineWithSampler(db, ws.NewHub(), NewSampler(100000, KeepNPlusOne))
+	p := closeTestPipeline(t, NewPipelineWithSampler(db, ws.NewHub(), NewSampler(100000, KeepNPlusOne)))
 	p.SetSelfService("spaniel")
 	makeTrace := func(service, trace string) ptrace.Traces {
 		return makeTraces(service, func(ss ptrace.ScopeSpans) {

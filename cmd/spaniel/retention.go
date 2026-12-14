@@ -109,7 +109,7 @@ func retentionConfig(days, maxSessions, maxDBSizeMB int) storage.RetentionConfig
 // runRetention applies age/count retention immediately and then hourly. The
 // storage guard alone owns size recovery and its 80% -> 70% admission latch;
 // an independent hourly cap-only pass must not race it and reopen at 100%.
-func runRetention(store *storage.DB, cfg storage.RetentionConfig, policy *storageGuardPolicy) {
+func runRetention(stop context.Context, store *storage.DB, cfg storage.RetentionConfig, policy *storageGuardPolicy) {
 	apply := func() {
 		ctx, span := telemetry.Tracer("retention").Start(context.Background(), "retention.prune")
 		t0 := time.Now()
@@ -152,11 +152,19 @@ func runRetention(store *storage.DB, cfg storage.RetentionConfig, policy *storag
 			)
 		}
 	}
+	if stop.Err() != nil {
+		return
+	}
 	apply()
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
-	for range ticker.C {
-		apply()
+	for {
+		select {
+		case <-stop.Done():
+			return
+		case <-ticker.C:
+			apply()
+		}
 	}
 }
 
@@ -280,8 +288,8 @@ func checkStorageGuard(store storageGuardStore, policy *storageGuardPolicy) {
 // runStorageGuard enforces the live size policy between hourly retention
 // passes. Checking every five seconds provides enough headroom for bursty
 // local telemetry without continuously querying DuckDB.
-func runStorageGuard(store *storage.DB, policy *storageGuardPolicy) {
-	runStorageGuardChecks(context.Background(), storageGuardInterval, func() {
+func runStorageGuard(stop context.Context, store *storage.DB, policy *storageGuardPolicy) {
+	runStorageGuardChecks(stop, storageGuardInterval, func() {
 		if checkStorageWAL(store, policy, store.WALSize(), func(ctx context.Context) error {
 			return store.WithContext(ctx).Checkpoint()
 		}) {

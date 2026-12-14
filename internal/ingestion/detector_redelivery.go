@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zfogg/spaniel/internal/ingestion/detectors"
+	"github.com/zfogg/spaniel/internal/storage"
 	"github.com/zfogg/spaniel/internal/telemetry"
 	"github.com/zfogg/spaniel/internal/ws"
 	"gorm.io/gorm"
@@ -24,6 +25,10 @@ func (p *Pipeline) runRedeliveryDetector(traceID, sessionID string) {
 		slog.Warn("redelivery detector read failed", "trace_id", traceID, "error", err)
 		return
 	}
+	p.analyzeRedelivery(spans)
+}
+
+func (p *Pipeline) analyzeRedelivery(spans []*storage.Span) {
 	if !detectors.HasRedeliveryCandidates(spans) {
 		return
 	}

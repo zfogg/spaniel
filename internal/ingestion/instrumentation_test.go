@@ -30,6 +30,11 @@ func TestIngestTraces_NestedSpans(t *testing.T) {
 
 	// Pipeline is constructed AFTER the provider is set so its tracer exports.
 	p := NewPipeline(db, ws.NewHub())
+	t.Cleanup(func() {
+		if err := p.Close(context.Background()); err != nil {
+			t.Errorf("close pipeline: %v", err)
+		}
+	})
 	td := makeTraces("demo-app", func(ss ptrace.ScopeSpans) {
 		putSpan(ss, "a", "1", "", "GET /checkout", ptrace.SpanKindServer, nil)
 	})

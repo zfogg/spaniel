@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -11,6 +12,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestServiceRoutingPreservesTraceParentsAndResources(t *testing.T) {
@@ -51,6 +54,59 @@ func TestServiceRoutingPreservesTraceParentsAndResources(t *testing.T) {
 	if spans[0].Parent.SpanID() != spans[1].SpanContext.SpanID() || spans[0].SpanContext.TraceID() != spans[1].SpanContext.TraceID() {
 		t.Fatal("routing broke child context")
 	}
+}
+
+type deadlineSpanExporter struct{}
+
+func (deadlineSpanExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error {
+	return status.Error(codes.DeadlineExceeded, "blocked export")
+}
+func (deadlineSpanExporter) Shutdown(context.Context) error { return nil }
+
+func TestSelfTraceExporterRecordsDeadline(t *testing.T) {
+	previousProvider := otel.GetMeterProvider()
+	metricsMu.Lock()
+	previousCatalog := metricsCatalog
+	metricsMu.Unlock()
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	otel.SetMeterProvider(provider)
+	InitMetrics()
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previousProvider)
+		metricsMu.Lock()
+		metricsCatalog = previousCatalog
+		activeMetrics.Store(previousCatalog)
+		metricsMu.Unlock()
+		_ = provider.Shutdown(context.Background())
+	})
+	err := (serviceSpanExporter{deadlineSpanExporter{}}).ExportSpans(context.Background(), nil)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("export error = %v", err)
+	}
+	var collected metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &collected); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range collected.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if m.Name != "spaniel.ingest.self.duration" {
+				continue
+			}
+			histogram, ok := m.Data.(metricdata.Histogram[float64])
+			if !ok || len(histogram.DataPoints) != 1 {
+				t.Fatalf("unexpected histogram: %#v", m.Data)
+			}
+			point := histogram.DataPoints[0]
+			stage, _ := point.Attributes.Value(attribute.Key("operation"))
+			result, _ := point.Attributes.Value(attribute.Key("result"))
+			if stage.AsString() != "trace_export" || result.AsString() != "deadline" || point.Count != 1 {
+				t.Fatalf("unexpected self export point: %#v", point)
+			}
+			return
+		}
+	}
+	t.Fatal("self export duration metric missing")
 }
 
 type captureMetricExporter struct {

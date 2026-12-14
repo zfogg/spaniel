@@ -577,7 +577,7 @@ func receiverConfigError(grpcPort, httpPort int) error {
 
 var notifyShutdown = signal.NotifyContext
 
-func run(cfg runConfig) error {
+func run(cfg runConfig) (runErr error) {
 	// Fail fast before any side effects (DB open, goroutines) if there's no way
 	// to ingest telemetry.
 	if err := receiverConfigError(cfg.OTLPGRPCPort, cfg.OTLPHTTPPort); err != nil {
@@ -633,7 +633,7 @@ func run(cfg runConfig) error {
 	if err := setupOTel(""); err != nil {
 		return fmt.Errorf("self-telemetry setup: %w", err)
 	}
-	shutdownOTel := func() {
+	shutdownOTel := func() error {
 		otelMu.Lock()
 		fn := otelActive
 		otelActive = nil
@@ -645,10 +645,13 @@ func run(cfg runConfig) error {
 		if fn != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			_ = fn(ctx)
+			if err := fn(ctx); err != nil {
+				return fmt.Errorf("flush self telemetry: %w", err)
+			}
 		}
+		return nil
 	}
-	defer shutdownOTel()
+	defer func() { runErr = errors.Join(runErr, shutdownOTel()) }()
 
 	startCtx, startSpan := telemetry.Tracer("startup").Start(context.Background(), "startup")
 
@@ -656,7 +659,7 @@ func run(cfg runConfig) error {
 	if err != nil {
 		return fmt.Errorf("open storage: %w", err)
 	}
-	defer store.Close() //nolint:errcheck
+	defer func() { runErr = errors.Join(runErr, store.Close()) }()
 	if err := loadDashboardDefinitions(store, cfg.DashboardsDir); err != nil {
 		return err
 	}
@@ -681,25 +684,41 @@ func run(cfg runConfig) error {
 
 	storagePolicy := newStorageGuardPolicy(int64(cfg.MaxDBSizeMB)*1024*1024, cfg.AutoPrune)
 	telemetry.Catalog().SetStorageDBSizeLimit(int64(cfg.MaxDBSizeMB) * 1024 * 1024)
+	backgroundCtx, cancelBackground := context.WithCancel(context.Background())
+	var backgroundWorkers sync.WaitGroup
+	var stopBackgroundOnce sync.Once
+	stopBackground := func() {
+		stopBackgroundOnce.Do(func() {
+			cancelBackground()
+			backgroundWorkers.Wait()
+		})
+	}
+	defer stopBackground()
 
 	// Panic-safe: a bare `go` here means a single panic silently kills
 	// auto-pruning for the rest of the process lifetime and the disk fills up.
+	backgroundWorkers.Add(1)
 	goroutine.Go(func() {
-		runRetention(store, retentionConfig(cfg.RetentionDays, cfg.MaxSessions, 0), storagePolicy)
+		defer backgroundWorkers.Done()
+		runRetention(backgroundCtx, store, retentionConfig(cfg.RetentionDays, cfg.MaxSessions, 0), storagePolicy)
 	}, "subsystem", "retention")
 
 	// Enforce the size cap between retention passes. Auto-prune mode deletes old
 	// sessions proactively; preserve mode pauses ingestion at the hard cap.
+	backgroundWorkers.Add(1)
 	goroutine.Go(func() {
-		runStorageGuard(store, storagePolicy)
+		defer backgroundWorkers.Done()
+		runStorageGuard(backgroundCtx, store, storagePolicy)
 	}, "subsystem", "storage-guard")
 
 	sampler := ingestion.NewSampler(cfg.SampleRate, ingestion.ParseAlwaysKeep(cfg.SampleAlwaysKeep))
 	limiter := ingestion.NewSourceLimiter(cfg.SourceRPS, cfg.SourceBurst)
 	pipeline := ingestion.NewPipelineFull(store, hub, sampler, limiter)
+	pipeline.SetSelfTelemetryToken(selfToken)
 	defer func() {
-		shutdownOTel()
-		_ = pipeline.Close(context.Background())
+		stopBackground()
+		runErr = errors.Join(runErr, shutdownOTel())
+		runErr = errors.Join(runErr, pipeline.Close(context.Background()))
 	}() // self-export and accepted work drain before storage closes
 	pipeline.SetLiveNotifier(live.NewPublisher(store, hub, pipeline, pipeline.DropCounters()).Notify)
 	// Store Spaniel's own self-telemetry quietly (no instrumentation/lint/
@@ -711,19 +730,26 @@ func run(cfg runConfig) error {
 		pipeline.DropCounters().Seed(dSpans, dLogs, dMetrics)
 	}
 	// Persist drop counters every 30 s.
-	go func() {
+	backgroundWorkers.Add(1)
+	goroutine.Go(func() {
+		defer backgroundWorkers.Done()
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
-		for range t.C {
-			dc := pipeline.DropCounters()
-			ctx, span := telemetry.Tracer("maintenance").Start(context.Background(), "maintenance.persist_drop_counters")
-			if err := store.WithContext(ctx).SaveDropCounters(dc.DroppedSpansTotal(), dc.DroppedLogsTotal(), dc.DroppedMetricPointsTotal()); err != nil {
-				span.RecordError(err)
-				span.SetStatus(codes.Error, "persist drop counters")
+		for {
+			select {
+			case <-backgroundCtx.Done():
+				return
+			case <-t.C:
+				dc := pipeline.DropCounters()
+				ctx, span := telemetry.Tracer("maintenance").Start(backgroundCtx, "maintenance.persist_drop_counters")
+				if err := store.WithContext(ctx).SaveDropCounters(dc.DroppedSpansTotal(), dc.DroppedLogsTotal(), dc.DroppedMetricPointsTotal()); err != nil {
+					span.RecordError(err)
+					span.SetStatus(codes.Error, "persist drop counters")
+				}
+				span.End()
 			}
-			span.End()
 		}
-	}()
+	}, "subsystem", "drop-counters")
 
 	var fwd *forwarder.Forwarder
 	if len(cfg.ForwardURLs) > 0 {
@@ -791,6 +817,33 @@ func run(cfg runConfig) error {
 	}
 
 	grpcLS := &otlpLs{}
+	httpLS := &otlpLs{}
+	var otlpServersMu sync.Mutex
+	var otlpServers []*http.Server
+	var receiversOnce sync.Once
+	var receiversErr error
+	shutdownReceivers := func() error {
+		receiversOnce.Do(func() {
+			closeOTLP(httpLS)
+			closeOTLP(grpcLS)
+			grpcRcv.Stop()
+			otlpServersMu.Lock()
+			servers := append([]*http.Server(nil), otlpServers...)
+			otlpServersMu.Unlock()
+			for _, server := range servers {
+				if err := server.Shutdown(context.Background()); err != nil {
+					receiversErr = errors.Join(receiversErr, fmt.Errorf("drain OTLP HTTP: %w", err))
+				}
+			}
+		})
+		return receiversErr
+	}
+	defer func() {
+		pipeline.StopExternalIntake()
+		stopBackground()
+		runErr = errors.Join(runErr, shutdownOTel())
+		runErr = errors.Join(runErr, shutdownReceivers())
+	}()
 	startGRPC := func(port int) error {
 		closeOTLP(grpcLS)
 		if port == 0 {
@@ -848,7 +901,6 @@ func run(cfg runConfig) error {
 	)
 	otlpHandler = securitySvc.HTTP(otlpHandler, false)
 
-	httpLS := &otlpLs{}
 	startOTLPHTTP := func(port int) error {
 		closeOTLP(httpLS)
 		if port == 0 {
@@ -863,8 +915,12 @@ func run(cfg runConfig) error {
 		httpLS.lns = lns
 		httpLS.port = port
 		httpLS.mu.Unlock()
+		otlpServer := &http.Server{Handler: otlpHandler, ReadHeaderTimeout: 10 * time.Second}
+		otlpServersMu.Lock()
+		otlpServers = append(otlpServers, otlpServer)
+		otlpServersMu.Unlock()
 		go func() {
-			if err := serveHTTP(lns, otlpHandler); err != nil {
+			if err := serveAll(lns, otlpServer); err != nil {
 				slog.Error("otlp http receiver stopped", "err", err)
 			}
 		}()
@@ -1090,34 +1146,55 @@ func run(cfg runConfig) error {
 	}
 
 	// On signal: trigger graceful HTTP drain, then run shutdown tasks.
+	uiShutdownDone := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
+		pipeline.StopExternalIntake()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		uiShutdownDone <- srv.Shutdown(shutCtx)
 	}()
 
 	serveErr := serveAll(wrapTLS(lns, tlsCfg), srv)
+	if ctx.Err() != nil {
+		if err := <-uiShutdownDone; err != nil {
+			_ = srv.Close()
+			return fmt.Errorf("drain UI HTTP: %w", err)
+		}
+	}
 
-	shutdownOTel()
+	pipeline.StopExternalIntake()
+	// Finish any physical swap before the last self-export, so maintenance
+	// cannot reject that export while shutdown is draining.
+	stopBackground()
+	// Finish self-export while its receiver is still available.
+	selfErr := shutdownOTel()
+	// Stop new connections and let already accepted requests finish before the
+	// pipeline rejects new work and storage is closed.
+	if err := shutdownReceivers(); err != nil {
+		return errors.Join(selfErr, err)
+	}
 	// Stop accepting exports and drain the shared write batch before retention.
 	if err := pipeline.Close(context.Background()); err != nil {
-		return fmt.Errorf("drain ingestion: %w", err)
+		return errors.Join(selfErr, fmt.Errorf("drain ingestion: %w", err))
 	}
 	// Shutdown tasks: run a final retention pass, flush drop counters, close DB.
 	retCfg := retentionConfig(cfg.RetentionDays, cfg.MaxSessions, 0)
 	retCfg.MaxDBSizeBytes = storagePolicy.RetentionSizeLimit()
+	shutdownErr := selfErr
 	if _, err := store.Prune(retCfg, store.ActiveSessionID()); err != nil {
-		fmt.Fprintf(os.Stderr, "shutdown retention: %v\n", err)
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("shutdown retention: %w", err))
 	}
 	dc := pipeline.DropCounters()
-	_ = store.SaveDropCounters(dc.DroppedSpansTotal(), dc.DroppedLogsTotal(), dc.DroppedMetricPointsTotal())
+	if err := store.SaveDropCounters(dc.DroppedSpansTotal(), dc.DroppedLogsTotal(), dc.DroppedMetricPointsTotal()); err != nil {
+		shutdownErr = errors.Join(shutdownErr, fmt.Errorf("save drop counters: %w", err))
+	}
 
 	// A listener-closed error from a clean shutdown is not a real failure.
 	if ctx.Err() != nil {
-		return nil
+		return shutdownErr
 	}
-	return serveErr
+	return errors.Join(shutdownErr, serveErr)
 }
 
 // bindHosts returns the configured bind addresses (IPv4 and/or IPv6). Blank
@@ -1193,7 +1270,7 @@ func serveAll(lns []net.Listener, srv *http.Server) error {
 	var g errgroup.Group
 	for _, ln := range lns {
 		g.Go(func() error {
-			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 				return err
 			}
 			return nil

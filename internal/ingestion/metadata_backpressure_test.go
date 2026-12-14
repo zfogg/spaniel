@@ -23,6 +23,11 @@ func TestIngestMetadataDoesNotWaitForReaders(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			db := openTestDB(t)
 			p := NewPipeline(db, ws.NewHub())
+			t.Cleanup(func() {
+				if err := p.Close(context.Background()); err != nil {
+					t.Errorf("close pipeline: %v", err)
+				}
+			})
 			// This regression isolates reserved SQL connections from collection latency.
 			p.batches.window = 10 * time.Millisecond
 			if self {

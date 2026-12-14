@@ -22,6 +22,8 @@ type poolMetricQueue struct {
 	mu      sync.Mutex
 	pending map[poolMetricKey]struct{}
 	running bool
+	closed  bool
+	workers sync.WaitGroup
 }
 
 // schedulePoolMetric is invoked only after the metric batch has committed. The
@@ -38,6 +40,10 @@ func (p *Pipeline) schedulePoolMetric(point storage.Metric) {
 	key := poolMetricKey{point.SessionID, point.ServiceName, pool, point.Name, point.TimestampNs / poolMetricWindow * poolMetricWindow}
 	q := &p.poolMetrics
 	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return
+	}
 	if q.pending == nil {
 		q.pending = make(map[poolMetricKey]struct{})
 	}
@@ -52,8 +58,10 @@ func (p *Pipeline) schedulePoolMetric(point storage.Metric) {
 		return
 	}
 	q.running = true
+	q.workers.Add(1)
 	q.mu.Unlock()
 	goroutine.Go(func() {
+		defer q.workers.Done()
 		for {
 			q.mu.Lock()
 			var key poolMetricKey
@@ -71,6 +79,13 @@ func (p *Pipeline) schedulePoolMetric(point storage.Metric) {
 			p.evaluatePoolMetric(key, time.Now().UnixNano())
 		}
 	}, "subsystem", "pool_metric_detector")
+}
+
+func (q *poolMetricQueue) close() {
+	q.mu.Lock()
+	q.closed = true
+	q.mu.Unlock()
+	q.workers.Wait()
 }
 
 func (p *Pipeline) evaluatePoolMetric(key poolMetricKey, now int64) {

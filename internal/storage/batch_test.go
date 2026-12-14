@@ -1,10 +1,61 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
+
+func TestCloseReportsUnobservedBatchFailure(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("injected flush failure")
+	db.batcher.mu.Lock()
+	db.batcher.failLocked(want)
+	db.batcher.mu.Unlock()
+	if err := db.Close(); !errors.Is(err, want) {
+		t.Fatalf("Close() = %v, want injected flush failure", err)
+	}
+}
+
+func TestConcurrentBatcherCloseWaitsAndReturnsSameFailure(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	b := db.batcher
+	close(b.stop)
+	<-b.done
+	b.stop, b.done = make(chan struct{}), make(chan struct{})
+	want := errors.New("injected close failure")
+	b.mu.Lock()
+	b.failLocked(want)
+	b.mu.Unlock()
+	first := make(chan error, 1)
+	go func() { first <- b.Close() }()
+	<-b.stop // first closer has marked the batcher closed
+	second := make(chan error, 1)
+	go func() { second <- b.Close() }()
+	select {
+	case err := <-second:
+		close(b.done)
+		<-first
+		t.Fatalf("second close returned before the first finished: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(b.done)
+	if err := <-first; !errors.Is(err, want) {
+		t.Fatalf("first close = %v, want %v", err, want)
+	}
+	if err := <-second; !errors.Is(err, want) {
+		t.Fatalf("second close = %v, want %v", err, want)
+	}
+}
 
 // TestBatcherAppendFlushRoundTrip verifies that spans/logs/metrics appended via
 // the Appender become visible after a flush, with JSON columns stored verbatim

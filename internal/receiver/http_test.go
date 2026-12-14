@@ -3,6 +3,7 @@ package receiver
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,11 @@ func newTestReceiver(t *testing.T) (*HTTPReceiver, *storage.DB) {
 	db.SetActiveSession(sess.ID, sess.Label)
 
 	pipeline := ingestion.NewPipeline(db, ws.NewHub())
+	t.Cleanup(func() {
+		if err := pipeline.Close(context.Background()); err != nil {
+			t.Errorf("close pipeline: %v", err)
+		}
+	})
 	return NewHTTPReceiver(pipeline), db
 }
 

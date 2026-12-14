@@ -39,15 +39,20 @@ func (d *DB) RecordPoolMetricFinding(session, service, pool, metric string, wind
 }
 
 func (d *DB) InsertLintWarning(w *LintWarning) error {
-	if err := d.namedQuery("InsertLintWarning").LintWarning.Create(w); err != nil {
+	return d.InsertLintWarnings([]*LintWarning{w})
+}
+
+// InsertLintWarnings keeps each warning while coalescing database and inbox
+// writes for a group of spans. Notifications retain their existing dedupe key.
+func (d *DB) InsertLintWarnings(warnings []*LintWarning) error {
+	if len(warnings) == 0 {
+		return nil
+	}
+	if err := d.namedQuery("InsertLintWarnings").LintWarning.Create(warnings...); err != nil {
 		return err
 	}
 	d.changed("lint", "lint", "trace")
-	return d.RecordNotification(&NotificationRecord{
-		Source: "lint", SourceID: w.TraceID + ":" + w.SpanID, Severity: w.Severity,
-		Title: "Lint: " + w.RuleID, Body: w.Message, Link: "/lint",
-		DedupeKey: "lint:" + w.RuleID + ":" + w.SpanID,
-	})
+	return d.recordLintNotifications(warnings)
 }
 
 // InsertMissingTraceLints makes repeated analysis and late-arriving spans
@@ -143,8 +148,17 @@ func (d *DB) ListTraceIssuesBySession(sessionID string) ([]*TraceIssue, error) {
 
 // DeleteObsoleteTraceIssues removes superseded findings after a complete analysis.
 func (d *DB) DeleteObsoleteTraceIssues(traceID, sessionID, kind string, keep []string) error {
+	return d.DeleteObsoleteTraceIssuesBatch([]string{traceID}, sessionID, kind, keep)
+}
+
+// DeleteObsoleteTraceIssuesBatch reconciles one kind for traces in one session.
+// Finding IDs are globally unique, so the union of retained IDs is sufficient.
+func (d *DB) DeleteObsoleteTraceIssuesBatch(traceIDs []string, sessionID, kind string, keep []string) error {
+	if len(traceIDs) == 0 {
+		return nil
+	}
 	q := d.namedQuery("DeleteObsoleteTraceIssues")
-	rows := q.TraceIssue.Where(q.TraceIssue.TraceID.Eq(traceID), q.TraceIssue.SessionID.Eq(sessionID), q.TraceIssue.Kind.Eq(kind))
+	rows := q.TraceIssue.Where(q.TraceIssue.TraceID.In(traceIDs...), q.TraceIssue.SessionID.Eq(sessionID), q.TraceIssue.Kind.Eq(kind))
 	if len(keep) > 0 {
 		rows = rows.Where(q.TraceIssue.ID.NotIn(keep...))
 	}

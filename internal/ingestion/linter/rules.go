@@ -3,6 +3,7 @@ package linter
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
@@ -290,27 +291,33 @@ func applicationPrefix(s *storage.Span) string {
 
 // LintSpan runs the semantic-convention lint rules for a persisted span.
 func LintSpan(s *storage.Span, sessionID string, store *storage.DB, tracer trace.Tracer) {
+	copy := *s
+	copy.SessionID = sessionID
+	LintSpans([]*storage.Span{&copy}, store, tracer)
+}
+
+// LintSpans evaluates the same rules for each span and persists findings in a
+// group, avoiding a separate database transaction and inbox lookup per warning.
+func LintSpans(spans []*storage.Span, store *storage.DB, tracer trace.Tracer) {
 	_, lspan := tracer.Start(context.Background(), "lintSpan",
-		trace.WithAttributes(
-			attribute.String("span_id", s.SpanID),
-			attribute.String("service.name", s.ServiceName),
-		))
+		trace.WithAttributes(attribute.Int("span.count", len(spans))))
 	defer lspan.End()
-	for _, rule := range rules {
-		msg, fired := rule.Check(s)
-		if !fired {
-			continue
+	var warnings []*storage.LintWarning
+	for _, s := range spans {
+		for _, rule := range rules {
+			msg, fired := rule.Check(s)
+			if !fired {
+				continue
+			}
+			telemetry.Catalog().RecordLintWarning(context.Background(), rule.ID, rule.Severity)
+			warnings = append(warnings, &storage.LintWarning{
+				SpanID: s.SpanID, TraceID: s.TraceID, SessionID: s.SessionID,
+				RuleID: rule.ID, Message: msg, Severity: rule.Severity, CreatedAt: time.Now().UnixNano(),
+			})
 		}
-		telemetry.Catalog().RecordLintWarning(context.Background(), rule.ID, rule.Severity)
-		_ = store.InsertLintWarning(&storage.LintWarning{
-			SpanID:    s.SpanID,
-			TraceID:   s.TraceID,
-			SessionID: sessionID,
-			RuleID:    rule.ID,
-			Message:   msg,
-			Severity:  rule.Severity,
-			CreatedAt: time.Now().UnixNano(),
-		})
+	}
+	if err := store.InsertLintWarnings(warnings); err != nil {
+		slog.Error("span lint write failed", "spans", len(spans), "warnings", len(warnings), "error", err)
 	}
 }
 

@@ -21,6 +21,8 @@ type DB struct {
 	changeNotify              func([]string, string)
 	pool                      *switchablePool
 	maintenanceMu             *sync.Mutex
+	ingestionMu               *sync.RWMutex
+	ingestionPause            *atomic.Int64
 	gorm                      *gorm.DB
 	query                     *querygen.Query
 	batcher                   *Batcher
@@ -45,6 +47,21 @@ type DB struct {
 	retentionPhysicalGrace    *atomic.Bool   // at most one index-growth retry without total progress
 	maintenanceOwned          bool           // all SQL leases are reserved until maintenance and recovery finish
 }
+
+// TryBeginIngestion pins the serving database against a physical file swap.
+// A pending or active swap rejects new groups so exporters can retry promptly.
+func (d *DB) TryBeginIngestion() bool {
+	if d.ingestionPause.Load() > 0 || !d.ingestionMu.TryRLock() {
+		return false
+	}
+	if d.ingestionPause.Load() > 0 {
+		d.ingestionMu.RUnlock()
+		return false
+	}
+	return true
+}
+
+func (d *DB) EndIngestion() { d.ingestionMu.RUnlock() }
 
 // WithContext returns a shallow copy of DB whose GORM queries carry ctx, so the
 // OTel plugin (see otel.go) nests DuckDB query spans under the caller's span.
@@ -109,30 +126,26 @@ func Open(path string) (*DB, error) {
 		SkipDefaultTransaction: true,
 	})
 	if err != nil {
-		_ = sqlPool.Close()
-		return nil, fmt.Errorf("open duckdb: %w", err)
+		return nil, errors.Join(fmt.Errorf("open duckdb: %w", err), sqlPool.Close())
 	}
 	sqlDB, err := g.DB()
 	if err != nil {
-		return nil, fmt.Errorf("duckdb pool: %w", err)
+		return nil, errors.Join(fmt.Errorf("duckdb pool: %w", err), sqlPool.Close())
 	}
 	sqlDB.SetMaxOpenConns(duckDBMaxOpenConnections)
 	sqlDB.SetMaxIdleConns(duckDBMaxOpenConnections)
 	if err := sqlDB.Ping(); err != nil {
-		return nil, fmt.Errorf("ping duckdb: %w", err)
+		return nil, errors.Join(fmt.Errorf("ping duckdb: %w", err), sqlDB.Close())
 	}
-	d := &DB{activeSession: &atomic.Pointer[activeSessionState]{}, gorm: g, pool: pool, maintenanceMu: &sync.Mutex{}, path: path, full: &atomic.Bool{}, dashboardSampleMu: &sync.Mutex{}, traceLintMu: &sync.Mutex{}, notificationMu: &sync.Mutex{}, metricCatalogEpoch: &atomic.Uint64{}, retentionFloor: &atomic.Int64{}, retentionRetry: &atomic.Int64{}, retentionCheckpointReady: &atomic.Bool{}, retentionReclaimed: &atomic.Bool{}, retentionRebuildVisited: &atomic.Uint64{}, retentionPhysicalLast: &atomic.Int64{}, retentionPhysicalReady: &atomic.Bool{}, retentionPhysicalFreed: &atomic.Int64{}, retentionPhysicalRatio: &atomic.Uint64{}, retentionPhysicalData: &atomic.Int64{}, retentionPhysicalSnapshot: &atomic.Int64{}, retentionPhysicalGrace: &atomic.Bool{}}
+	d := &DB{activeSession: &atomic.Pointer[activeSessionState]{}, gorm: g, pool: pool, maintenanceMu: &sync.Mutex{}, ingestionMu: &sync.RWMutex{}, ingestionPause: &atomic.Int64{}, path: path, full: &atomic.Bool{}, dashboardSampleMu: &sync.Mutex{}, traceLintMu: &sync.Mutex{}, notificationMu: &sync.Mutex{}, metricCatalogEpoch: &atomic.Uint64{}, retentionFloor: &atomic.Int64{}, retentionRetry: &atomic.Int64{}, retentionCheckpointReady: &atomic.Bool{}, retentionReclaimed: &atomic.Bool{}, retentionRebuildVisited: &atomic.Uint64{}, retentionPhysicalLast: &atomic.Int64{}, retentionPhysicalReady: &atomic.Bool{}, retentionPhysicalFreed: &atomic.Int64{}, retentionPhysicalRatio: &atomic.Uint64{}, retentionPhysicalData: &atomic.Int64{}, retentionPhysicalSnapshot: &atomic.Int64{}, retentionPhysicalGrace: &atomic.Bool{}}
 	if err := d.recoverReclaimIndexes(); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("recover interrupted reclamation: %w", err)
+		return nil, errors.Join(fmt.Errorf("recover interrupted reclamation: %w", err), sqlDB.Close())
 	}
 	if err := d.migrate(); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("migrate: %w", err)
+		return nil, errors.Join(fmt.Errorf("migrate: %w", err), sqlDB.Close())
 	}
 	if err := d.initReclaimIndexSlots(); err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("initialize reclamation journal: %w", err)
+		return nil, errors.Join(fmt.Errorf("initialize reclamation journal: %w", err), sqlDB.Close())
 	}
 	_ = g.Use(newGORMPlugin())
 	d.query = querygen.Use(g)
@@ -146,8 +159,7 @@ func Open(path string) (*DB, error) {
 	// exist for the appenders to bind to.
 	b, err := newBatcher(sqlDB)
 	if err != nil {
-		_ = sqlDB.Close()
-		return nil, fmt.Errorf("init batcher: %w", err)
+		return nil, errors.Join(fmt.Errorf("init batcher: %w", err), sqlDB.Close())
 	}
 	d.batcher = b
 	return d, nil
@@ -224,14 +236,15 @@ func (d *DB) SQL() *sql.DB {
 func (d *DB) Close() error {
 	// Flush and release appenders (and their pinned connections) before closing
 	// the pool, so buffered rows are persisted on graceful shutdown.
+	var batchErr error
 	if d.batcher != nil {
-		_ = d.batcher.Close()
+		batchErr = d.batcher.Close()
 	}
 	sqlDB, err := d.gorm.DB()
 	if err != nil {
-		return err
+		return errors.Join(batchErr, err)
 	}
-	return sqlDB.Close()
+	return errors.Join(batchErr, sqlDB.Close())
 }
 
 // SetChangeNotifier installs a nonblocking durable-change sink before serving

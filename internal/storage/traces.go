@@ -184,6 +184,16 @@ func (d *DB) GetTraceInSessionForDetection(traceID, sessionID string) ([]*Span, 
 	return q.Where(q.TraceID.Eq(traceID), q.SessionID.Eq(sessionID)).Order(q.StartNs).Find()
 }
 
+// GetTracesInSessionForDetection loads a bounded set of trace trees with one
+// query. Callers group the results by TraceID before running trace analysis.
+func (d *DB) GetTracesInSessionForDetection(traceIDs []string, sessionID string) ([]*Span, error) {
+	if len(traceIDs) == 0 {
+		return nil, nil
+	}
+	q := d.query.Span
+	return q.Where(q.TraceID.In(traceIDs...), q.SessionID.Eq(sessionID)).Order(q.StartNs).Find()
+}
+
 func (d *DB) GetTrace(traceID string, scope ...string) ([]*Span, error) {
 	q := d.query.Span.Where(d.query.Span.TraceID.Eq(traceID))
 	if session := optionalScope(scope, 0); session != "" {

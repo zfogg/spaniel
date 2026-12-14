@@ -397,6 +397,7 @@ func TestAllSevenRealAPINavigationRepairAndContextualFooter(t *testing.T) {
 	wait("9007199254740993")
 	capture("log-detail")
 	send("s")
+	wait("Span " + childID)
 	wait("9007199254740993")
 	send("back")
 	wait("Full log")

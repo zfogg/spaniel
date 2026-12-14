@@ -18,7 +18,7 @@ func TestPoolMetricIngestionAfterCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.SetActiveSession(session.ID, session.Label)
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	now := time.Now().UnixNano()
 	a, b := now-int64(30*time.Second), now-int64(10*time.Second)
 	if a/poolMetricWindow != b/poolMetricWindow {
@@ -65,7 +65,7 @@ func TestPoolMetricIngestionAfterCommit(t *testing.T) {
 
 func TestPoolMetricPersistenceAndLateData(t *testing.T) {
 	db := openTestDB(t)
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	now := int64(32 * time.Minute)
 	window := now / poolMetricWindow * poolMetricWindow
 	key := poolMetricKey{"session", "api", "orders", "db.client.connection.pending_requests", window}

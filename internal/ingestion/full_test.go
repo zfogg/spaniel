@@ -19,7 +19,7 @@ func TestIngestTraces_RejectsWhenFull(t *testing.T) {
 	db.SetActiveSession(sess.ID, sess.Label)
 	db.SetFull(true)
 
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	td := makeTraces("app", func(ss ptrace.ScopeSpans) {
 		putSpan(ss, "a", "1", "", "GET /x", ptrace.SpanKindServer, nil)
 	})
@@ -42,7 +42,7 @@ func TestIngestTraces_SelfAllowedWhenFull(t *testing.T) {
 	db.SetActiveSession(sess.ID, sess.Label)
 	db.SetFull(true)
 
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	p.SetSelfService("spaniel")
 	td := makeTraces("spaniel", func(ss ptrace.ScopeSpans) {
 		putSpan(ss, "a", "1", "", "self", ptrace.SpanKindServer, nil)

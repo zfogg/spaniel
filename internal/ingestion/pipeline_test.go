@@ -43,6 +43,22 @@ func openTestDB(t *testing.T) *storage.DB {
 	return db
 }
 
+// testPipeline drains background work before openTestDB closes its database.
+func testPipeline(t *testing.T, db *storage.DB, hub *ws.Hub) *Pipeline {
+	t.Helper()
+	return closeTestPipeline(t, NewPipeline(db, hub))
+}
+
+func closeTestPipeline(t *testing.T, p *Pipeline) *Pipeline {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := p.Close(context.Background()); err != nil {
+			t.Errorf("close pipeline: %v", err)
+		}
+	})
+	return p
+}
+
 // makeTraces builds a ptrace.Traces with one ResourceSpans (carrying service.name)
 // and the given child spans. If makeSpan returns kind=0, default Kind unset.
 func makeTraces(serviceName string, makeSpans func(ss ptrace.ScopeSpans)) ptrace.Traces {
@@ -85,7 +101,7 @@ func TestPipelineIngestTraces_NormalizationAndSessionTag(t *testing.T) {
 	}
 	db.SetActiveSession(sess.ID, sess.Label)
 
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	td := makeTraces("checkout-api", func(ss ptrace.ScopeSpans) {
 		putSpan(ss, "a", "1", "", "GET /cart", ptrace.SpanKindServer, map[string]string{
 			"http.request.method":       "GET",
@@ -119,12 +135,57 @@ func TestPipelineIngestTraces_NormalizationAndSessionTag(t *testing.T) {
 	}
 }
 
+func TestTailSampledTracePersistedBeforeIngestReturns(t *testing.T) {
+	db := openTestDB(t)
+	sess, err := db.CreateSession("tail-sampling", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetActiveSession(sess.ID, sess.Label)
+	p := NewPipelineWithSampler(db, ws.NewHub(), NewSampler(10, KeepNPlusOne))
+	td := makeTraces("sqlite", func(ss ptrace.ScopeSpans) {
+		putSpan(ss, "t", "s", "", "sqlite.read.open", ptrace.SpanKindClient, nil)
+	})
+	if err := p.IngestTraces(context.Background(), td); err != nil {
+		t.Fatal(err)
+	}
+	traceID := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).TraceID().String()
+	spans, err := db.GetTrace(traceID, sess.ID)
+	if err != nil || len(spans) != 1 {
+		t.Fatalf("acknowledged trace not persisted: spans=%d err=%v", len(spans), err)
+	}
+	if err := p.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPipelineCloseFlushesTailBufferBeforeTimer(t *testing.T) {
+	db := openTestDB(t)
+	sess, err := db.CreateSession("tail-close", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPipelineWithSampler(db, ws.NewHub(), NewSampler(10, KeepNPlusOne))
+	s := &storage.Span{TraceID: "tail-close-trace", SpanID: "tail-close-span", SessionID: sess.ID, ServiceName: "sqlite", Name: "read", Attributes: "{}", Resource: "{}"}
+	if err := p.bufferSpan(s.TraceID, s, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	p.scheduleDetectors(s.TraceID, s.SessionID)
+	if err := p.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	spans, err := db.GetTrace(s.TraceID, sess.ID)
+	if err != nil || len(spans) != 1 {
+		t.Fatalf("close lost buffered trace: spans=%d err=%v", len(spans), err)
+	}
+}
+
 func TestPipelineIngestTraces_LintWarningsCreated(t *testing.T) {
 	db := openTestDB(t)
 	sess, _ := db.CreateSession("lint-session", false)
 	db.SetActiveSession(sess.ID, sess.Label)
 
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	td := makeTraces("svc", func(ss ptrace.ScopeSpans) {
 		// HTTP client span missing both method and status_code → should fire two warnings.
 		putSpan(ss, "b", "2", "", "outgoing", ptrace.SpanKindClient, map[string]string{"url.full": "https://example.test/checkout"})
@@ -164,7 +225,7 @@ func TestPipelineIngestTraces_LintsNegativeTemporalSchedulingDuration(t *testing
 	}
 	db.SetActiveSession(sess.ID, sess.Label)
 
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	td := makeTraces("ratio-worker", func(ss ptrace.ScopeSpans) {
 		// Mirrors the negative-duration Temporal scheduling span observed in
 		// Ratio: a server-sourced start timestamp preceded a worker-local end
@@ -204,7 +265,7 @@ func TestPipelineIngestTraces_DetectorDebouncedN1(t *testing.T) {
 	sess, _ := db.CreateSession("n1-session", false)
 	db.SetActiveSession(sess.ID, sess.Label)
 
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	td := makeTraces("svc", func(ss ptrace.ScopeSpans) {
 		// Parent span "p" then 12 repeated DB statements under it → N+1 candidate.
 		putSpan(ss, "c", "p", "", "GET /users", ptrace.SpanKindServer, map[string]string{})
@@ -244,7 +305,7 @@ func TestPipelineIngestTraces_DetectorDebouncedN1(t *testing.T) {
 
 func TestPipelineScheduleDetectors_DebouncesRapidArrivals(t *testing.T) {
 	db := openTestDB(t)
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 
 	// Fire scheduleDetectors many times rapidly for the same trace; expect
 	// a single pending timer (subsequent calls reset the timer rather than queue).
@@ -273,7 +334,7 @@ func TestPipelineIngestTraces_SpanEventsPersisted(t *testing.T) {
 	sess, _ := db.CreateSession("events-session", false)
 	db.SetActiveSession(sess.ID, sess.Label)
 
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	td := makeTraces("svc", func(ss ptrace.ScopeSpans) {
 		s := ss.Spans().AppendEmpty()
 		var tid pcommon.TraceID
@@ -333,7 +394,7 @@ func TestPipelineIngestTraces_SpanLinksPersisted(t *testing.T) {
 	sess, _ := db.CreateSession("links-session", false)
 	db.SetActiveSession(sess.ID, sess.Label)
 
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	// Two link targets: (linkedTrace1, linkedSpan1) + (linkedTrace2, linkedSpan2).
 	td := makeTraces("svc", func(ss ptrace.ScopeSpans) {
 		s := ss.Spans().AppendEmpty()
@@ -439,7 +500,7 @@ func TestPipeline_BroadcastsLog(t *testing.T) {
 	defer srv.Close()
 	defer conn.CloseNow() //nolint:errcheck
 
-	p := NewPipeline(db, hub)
+	p := testPipeline(t, db, hub)
 
 	ld := makeLogs("log-svc", func(rl plog.ResourceLogs) {
 		rl.Resource().Attributes().PutStr("deployment.region", "west")
@@ -494,7 +555,7 @@ func TestPipeline_BroadcastsSelfTraceSnapshot(t *testing.T) {
 	defer srv.Close()
 	defer conn.CloseNow() //nolint:errcheck
 
-	p := NewPipeline(db, hub)
+	p := testPipeline(t, db, hub)
 	p.SetSelfService("spaniel")
 	td := makeTraces("spaniel", func(ss ptrace.ScopeSpans) {
 		s := ss.Spans().AppendEmpty()
@@ -562,7 +623,7 @@ func TestPipeline_BroadcastsSelfLogSnapshot(t *testing.T) {
 	defer srv.Close()
 	defer conn.CloseNow() //nolint:errcheck
 
-	p := NewPipeline(db, hub)
+	p := testPipeline(t, db, hub)
 	p.SetSelfService("spaniel")
 	ld := makeLogs("spaniel", func(rl plog.ResourceLogs) {
 		sl := rl.ScopeLogs().AppendEmpty()
@@ -610,7 +671,7 @@ func TestPipeline_BroadcastsMetric(t *testing.T) {
 	defer srv.Close()
 	defer conn.CloseNow() //nolint:errcheck
 
-	p := NewPipeline(db, hub)
+	p := testPipeline(t, db, hub)
 
 	md := makeMetrics("metric-svc", func(rm pmetric.ResourceMetrics) {
 		sm := rm.ScopeMetrics().AppendEmpty()
@@ -659,7 +720,7 @@ func TestIngestTraces_DropsWhenOverBudget(t *testing.T) {
 
 	// budget=5, no always-keep — healthy spans over budget should be dropped
 	sampler := NewSampler(5, 0)
-	p := NewPipelineWithSampler(db, ws.NewHub(), sampler)
+	p := closeTestPipeline(t, NewPipelineWithSampler(db, ws.NewHub(), sampler))
 
 	// Send 20 healthy spans (status_code=0)
 	td := makeTraces("svc", func(ss ptrace.ScopeSpans) {
@@ -691,7 +752,7 @@ func TestIngestTraces_ErrorsBypassBudget(t *testing.T) {
 
 	// budget=1 so the bucket empties after the first span
 	sampler := NewSampler(1, KeepErrors)
-	p := NewPipelineWithSampler(db, ws.NewHub(), sampler)
+	p := closeTestPipeline(t, NewPipelineWithSampler(db, ws.NewHub(), sampler))
 
 	// Send 5 healthy spans then 1 error span; only the first healthy + the error should land
 	td := makeTraces("svc", func(ss ptrace.ScopeSpans) {

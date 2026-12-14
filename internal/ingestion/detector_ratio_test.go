@@ -52,7 +52,7 @@ func TestPipelineRatioNotificationChannels(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.SetActiveSession(sess.ID, sess.Label)
-	p := NewPipeline(db, ws.NewHub())
+	p := testPipeline(t, db, ws.NewHub())
 	td := makeTraces("ratio-api", func(ss ptrace.ScopeSpans) {
 		putSpan(ss, "c", "p", "", "GET", ptrace.SpanKindServer, map[string]string{})
 		for i := range 6 {

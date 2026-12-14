@@ -22,10 +22,14 @@ type Metrics struct {
 	ingestPoints              metric.Int64Counter
 	ingestDropped             metric.Int64Counter
 	ingestQueueWait           metric.Float64Histogram
+	selfIngestDuration        metric.Float64Histogram
 	ingestBatchSize           metric.Int64Histogram
 	ingestBatchExports        metric.Int64Histogram
 	ingestBatchBytes          metric.Int64Histogram
 	ingestBufferedBytes       atomic.Int64
+	selfIngestDepth           atomic.Int64
+	selfIngestHighWater       atomic.Int64
+	selfIngestBytes           atomic.Int64
 	ingestRejected            metric.Int64Counter
 	ingestDecodeErrors        metric.Int64Counter
 	flushDuration             metric.Float64Histogram
@@ -51,7 +55,12 @@ type Metrics struct {
 	wsMessageBytes            metric.Int64Histogram
 	alertNotifications        metric.Int64Counter
 	lintWarnings              metric.Int64Counter
+	lintSkipped               metric.Int64Counter
 	detectorIssues            metric.Int64Counter
+	detectorQueueDepth        atomic.Int64
+	detectorDebounceDepth     atomic.Int64
+	detectorQueueHighWater    atomic.Int64
+	detectorDebounceHighWater atomic.Int64
 	storageRetentionRows      metric.Int64Counter
 	storageRows               metric.Int64Counter
 	storageWriteDuration      metric.Float64Histogram
@@ -104,6 +113,12 @@ type ForwardQueueDepth struct {
 var (
 	metricsMu      sync.Mutex
 	metricsCatalog *Metrics
+	// SDKs may retain a callback registered by an earlier catalog. Each
+	// callback reads the active catalog so an old registration cannot publish
+	// stale values after self-monitoring is enabled or its provider changes.
+	activeMetrics      atomic.Pointer[Metrics]
+	lintQueueDepth     atomic.Int64
+	lintQueueHighWater atomic.Int64
 )
 
 // InitMetrics must run after the real meter provider is installed. It is safe
@@ -127,7 +142,8 @@ func InitMetrics() *Metrics {
 			v, _ := meter.Int64Histogram("spaniel.ingest.batch_size", metric.WithDescription("Points in an ingestion batch"), metric.WithUnit("{point}"))
 			return v
 		}(), flushDuration: newDuration("spaniel.ingest.flush.duration", "Ingestion flush duration"), flushErrors: newCounter("spaniel.ingest.flush.errors", "Ingestion flush errors", "{error}"),
-		storageRows: newCounter("spaniel.storage.rows_written", "Rows written to storage", "{row}"), storageBytesWritten: newCounter("spaniel.storage.bytes_written", "Logical bytes written to storage", "By"), storageWriteDuration: newDuration("spaniel.storage.write.duration", "Storage write duration"), storageQueryDuration: newDuration("spaniel.storage.query.duration", "Storage query duration"), storageFailures: newCounter("spaniel.storage.failures", "Storage operation failures", "{failure}"), retentionDeleted: newCounter("spaniel.storage.retention.deleted", "Rows deleted by retention", "{row}"), storagePruneFailures: newCounter("spaniel.storage.prune.failures", "Storage prune failures", "{failure}"),
+		selfIngestDuration: newDuration("spaniel.ingest.self.duration", "Self telemetry export and ingestion stage duration"),
+		storageRows:        newCounter("spaniel.storage.rows_written", "Rows written to storage", "{row}"), storageBytesWritten: newCounter("spaniel.storage.bytes_written", "Logical bytes written to storage", "By"), storageWriteDuration: newDuration("spaniel.storage.write.duration", "Storage write duration"), storageQueryDuration: newDuration("spaniel.storage.query.duration", "Storage query duration"), storageFailures: newCounter("spaniel.storage.failures", "Storage operation failures", "{failure}"), retentionDeleted: newCounter("spaniel.storage.retention.deleted", "Rows deleted by retention", "{row}"), storagePruneFailures: newCounter("spaniel.storage.prune.failures", "Storage prune failures", "{failure}"),
 		forwardRetries: newCounter("spaniel.forwarder.retries", "Forwarder retry attempts", "{attempt}"), forwardDrops: newCounter("spaniel.forwarder.dropped", "Forwarder permanently dropped payloads", "{payload}"), forwardDuration: newDuration("spaniel.forwarder.export.duration", "Forwarder export duration"),
 		apiRequests: newCounter("spaniel.api.requests", "API requests", "{request}"), apiDuration: newDuration("spaniel.api.duration", "API request duration"), wsEvents: newCounter("spaniel.websocket.events", "WebSocket events", "{event}"), wsClientsConnected: newCounter("spaniel.websocket.clients.connected", "WebSocket clients connected", "{client}"), wsClientsDropped: newCounter("spaniel.websocket.clients.dropped", "WebSocket clients dropped", "{client}"), alertEvaluations: newCounter("spaniel.alerts.evaluations", "Alert rule evaluations", "{evaluation}"), cardinalityLimited: newCounter("spaniel.metrics.cardinality_limited", "Metric attributes or series collapsed by cardinality policy", "{attribute}"),
 		ingestRequests: newCounter("spaniel.ingest.requests", "Ingestion requests", "{request}"), ingestRateLimited: newCounter("spaniel.ingest.rate_limited", "Signals rejected by rate limiting", "{signal}"), ingestSampledOut: newCounter("spaniel.ingest.sampled_out", "Signals excluded by sampling", "{signal}"), ingestSeriesLimited: newCounter("spaniel.ingest.series_limited", "Metric series limited by cardinality policy", "{series}"), ingestStorageFull: newCounter("spaniel.ingest.storage_full_rejections", "Ingestion requests rejected because storage is full", "{request}"), storageFlushErrors: newCounter("spaniel.storage.flush.errors", "Storage flush errors", "{error}"), wsMessagesSent: newCounter("spaniel.websocket.messages.sent", "WebSocket messages sent", "{message}"), alertNotifications: newCounter("spaniel.alerts.notifications", "Alert notifications", "{notification}"), storageRetentionRows: newCounter("spaniel.storage.retention.deleted_rows", "Rows deleted by storage retention", "{row}"), lintWarnings: newCounter("spaniel.lint.warnings", "Lint warnings fired during span analysis", "{warning}"), detectorIssues: newCounter("spaniel.detector.issues_found", "Trace issues detected by post-ingestion detectors", "{issue}"),
@@ -135,7 +151,29 @@ func InitMetrics() *Metrics {
 	m.ingestBatchExports, _ = meter.Int64Histogram("spaniel.ingest.batch.exports", metric.WithDescription("Exports sharing a storage flush"), metric.WithUnit("{request}"))
 	m.ingestBatchBytes, _ = meter.Int64Histogram("spaniel.ingest.batch.bytes", metric.WithDescription("Protobuf bytes in a shared ingestion batch"), metric.WithUnit("By"))
 	_, _ = meter.Int64ObservableGauge("spaniel.ingest.queue.bytes", metric.WithDescription("Protobuf bytes retained by queued and executing exports"), metric.WithUnit("By"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
 		o.Observe(m.ingestBufferedBytes.Load())
+		return nil
+	}))
+	_, _ = meter.Int64ObservableGauge("spaniel.ingest.self.queue.depth", metric.WithDescription("Queued and executing self-telemetry exports"), metric.WithUnit("{request}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		if m := activeMetrics.Load(); m != nil {
+			o.Observe(m.selfIngestDepth.Load())
+		}
+		return nil
+	}))
+	_, _ = meter.Int64ObservableGauge("spaniel.ingest.self.queue.high_water", metric.WithDescription("Maximum self-telemetry exports queued or executing"), metric.WithUnit("{request}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		if m := activeMetrics.Load(); m != nil {
+			o.Observe(m.selfIngestHighWater.Load())
+		}
+		return nil
+	}))
+	_, _ = meter.Int64ObservableGauge("spaniel.ingest.self.queue.bytes", metric.WithDescription("Protobuf bytes retained by self-telemetry exports"), metric.WithUnit("By"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		if m := activeMetrics.Load(); m != nil {
+			o.Observe(m.selfIngestBytes.Load())
+		}
 		return nil
 	}))
 	m.ingestRequestDuration = newDuration("spaniel.ingest.request.duration", "Ingestion request duration")
@@ -145,35 +183,132 @@ func InitMetrics() *Metrics {
 	m.storageCheckpointDuration = newDuration("spaniel.storage.checkpoint.duration", "Storage checkpoint duration")
 	m.wsMessageBytes, _ = meter.Int64Histogram("spaniel.websocket.message.bytes", metric.WithDescription("WebSocket message bytes"), metric.WithUnit("By"))
 	m.storagePruneDuration = newDuration("spaniel.storage.prune.duration", "Storage prune duration")
+	m.lintSkipped = newCounter("spaniel.lint.skipped", "Span lint tasks skipped because workers were busy", "{span}")
+	_, _ = meter.Int64ObservableGauge("spaniel.lint.queue.depth", metric.WithDescription("Lint tasks waiting or blocked on queue admission"), metric.WithUnit("{span}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		o.Observe(lintQueueDepth.Load())
+		return nil
+	}))
+	_, _ = meter.Int64ObservableGauge("spaniel.lint.queue.high_water", metric.WithDescription("Maximum lint queue depth since startup"), metric.WithUnit("{span}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		o.Observe(lintQueueHighWater.Load())
+		return nil
+	}))
+	_, _ = meter.Int64ObservableGauge("spaniel.detector.debounce.depth", metric.WithDescription("Trace analyses waiting for debounce"), metric.WithUnit("{trace}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
+		o.Observe(m.detectorDebounceDepth.Load())
+		return nil
+	}))
+	_, _ = meter.Int64ObservableGauge("spaniel.detector.queue.depth", metric.WithDescription("Pending trace analyses"), metric.WithUnit("{trace}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
+		o.Observe(m.detectorQueueDepth.Load())
+		return nil
+	}))
+	_, _ = meter.Int64ObservableGauge("spaniel.detector.debounce.high_water", metric.WithDescription("Maximum debounce depth since startup"), metric.WithUnit("{trace}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
+		o.Observe(m.detectorDebounceHighWater.Load())
+		return nil
+	}))
+	_, _ = meter.Int64ObservableGauge("spaniel.detector.queue.high_water", metric.WithDescription("Maximum detector queue depth since startup"), metric.WithUnit("{trace}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
+		o.Observe(m.detectorQueueHighWater.Load())
+		return nil
+	}))
 	m.ingestQueueGauge, _ = meter.Int64ObservableGauge("spaniel.ingest.queue.depth", metric.WithDescription("Pending ingestion work"), metric.WithUnit("{request}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
 		o.Observe(m.ingestQueueDepth.Load())
 		return nil
 	}))
 	m.ingestCapacityGauge, _ = meter.Int64ObservableGauge("spaniel.ingest.queue.capacity", metric.WithDescription("Maximum concurrent ingestion work"), metric.WithUnit("{request}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
 		o.Observe(m.ingestQueueCapacity.Load())
 		return nil
 	}))
-	m.flushInFlightGauge, _ = meter.Int64ObservableGauge("spaniel.ingest.flush.in_flight", metric.WithDescription("Ingestion flushes in progress"), metric.WithUnit("{flush}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error { o.Observe(m.flushInFlight.Load()); return nil }))
+	m.flushInFlightGauge, _ = meter.Int64ObservableGauge("spaniel.ingest.flush.in_flight", metric.WithDescription("Ingestion flushes in progress"), metric.WithUnit("{flush}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
+		o.Observe(m.flushInFlight.Load())
+		return nil
+	}))
 	m.storageQueueGauge, _ = meter.Int64ObservableGauge("spaniel.storage.write_queue.depth", metric.WithDescription("Rows buffered for storage writes"), metric.WithUnit("{row}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
 		o.Observe(m.storageWriteQueue.Load())
 		return nil
 	}))
-	m.dbSizeLimitGauge, _ = meter.Int64ObservableGauge("spaniel.storage.db_size.limit", metric.WithDescription("Configured database size limit"), metric.WithUnit("By"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error { o.Observe(m.dbSizeLimit.Load()); return nil }))
+	m.dbSizeLimitGauge, _ = meter.Int64ObservableGauge("spaniel.storage.db_size.limit", metric.WithDescription("Configured database size limit"), metric.WithUnit("By"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
+		o.Observe(m.dbSizeLimit.Load())
+		return nil
+	}))
 	m.ingestActiveGauge, _ = meter.Int64ObservableGauge("spaniel.ingest.active_requests", metric.WithDescription("Ingestion requests in progress or waiting"), metric.WithUnit("{request}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
 		o.Observe(m.ingestQueueDepth.Load())
 		return nil
 	}))
-	m.storageFullGauge, _ = meter.Int64ObservableGauge("spaniel.storage.full", metric.WithDescription("Whether storage is rejecting ingestion"), metric.WithUnit("{state}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error { o.Observe(m.storageFull.Load()); return nil }))
+	m.storageFullGauge, _ = meter.Int64ObservableGauge("spaniel.storage.full", metric.WithDescription("Whether storage is rejecting ingestion"), metric.WithUnit("{state}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
+		o.Observe(m.storageFull.Load())
+		return nil
+	}))
 	m.maintenanceGauge, _ = meter.Int64ObservableGauge("spaniel.storage.maintenance.in_flight", metric.WithDescription("Storage maintenance operations in progress"), metric.WithUnit("{operation}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
 		o.Observe(m.maintenanceInFlight.Load())
 		return nil
 	}))
-	m.dbSizeCurrentGauge, _ = meter.Int64ObservableGauge("spaniel.storage.db_size.current", metric.WithDescription("Current DuckDB file size"), metric.WithUnit("By"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error { o.Observe(m.dbSizeCurrent.Load()); return nil }))
+	m.dbSizeCurrentGauge, _ = meter.Int64ObservableGauge("spaniel.storage.db_size.current", metric.WithDescription("Current DuckDB file size"), metric.WithUnit("By"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
+		o.Observe(m.dbSizeCurrent.Load())
+		return nil
+	}))
 	m.seriesCountGauge, _ = meter.Int64ObservableGauge("spaniel.metrics.series.count", metric.WithDescription("Indexed metric series count"), metric.WithUnit("{series}"), metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
 		o.Observe(m.activeSeriesValue.Load())
 		return nil
 	}))
 	m.serverUptimeGauge, _ = meter.Float64ObservableGauge("spaniel.server.uptime", metric.WithDescription("Spaniel process uptime"), metric.WithUnit("s"), metric.WithFloat64Callback(func(_ context.Context, o metric.Float64Observer) error {
+		m := activeMetrics.Load()
+		if m == nil {
+			return nil
+		}
 		o.Observe(time.Since(m.serverStartedAt).Seconds())
 		return nil
 	}))
@@ -183,17 +318,32 @@ func InitMetrics() *Metrics {
 		metric.WithDescription("Active indexed metric series in durable storage"),
 		metric.WithUnit("{series}"),
 		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			m := activeMetrics.Load()
+			if m == nil {
+				return nil
+			}
 			o.Observe(m.activeSeriesValue.Load())
 			return nil
 		}),
 	)
 	m.wsClients, _ = meter.Int64ObservableGauge("spaniel.websocket.clients",
 		metric.WithDescription("Currently connected WebSocket clients"), metric.WithUnit("{client}"),
-		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error { o.Observe(m.wsClientCount.Load()); return nil }),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			m := activeMetrics.Load()
+			if m == nil {
+				return nil
+			}
+			o.Observe(m.wsClientCount.Load())
+			return nil
+		}),
 	)
 	m.forwardQueueBytes, _ = meter.Int64ObservableGauge("spaniel.forwarder.queue.bytes",
 		metric.WithDescription("Pending bytes in forwarding spool queues"), metric.WithUnit("By"),
 		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			m := activeMetrics.Load()
+			if m == nil {
+				return nil
+			}
 			m.forwardQueueMu.RLock()
 			snapshot := m.forwardQueueSnapshot
 			m.forwardQueueMu.RUnlock()
@@ -206,6 +356,7 @@ func InitMetrics() *Metrics {
 		}),
 	)
 	metricsCatalog = m
+	activeMetrics.Store(m)
 	return m
 }
 
@@ -242,6 +393,12 @@ func (m *Metrics) RecordIngest(ctx context.Context, signal, result string, point
 }
 func (m *Metrics) RecordIngestQueueWait(ctx context.Context, durationMs float64) {
 	m.ingestQueueWait.Record(ctx, durationMs)
+}
+
+// RecordSelfIngestDuration uses a fixed stage/result vocabulary to distinguish
+// local exporter delay from ingestion queueing, writing, and flushing.
+func (m *Metrics) RecordSelfIngestDuration(ctx context.Context, stage, result string, durationMs float64) {
+	m.selfIngestDuration.Record(ctx, durationMs, metric.WithAttributes(attribute.String("operation", stage), attribute.String("result", result)))
 }
 func (m *Metrics) RecordFlush(ctx context.Context, result string, durationMs float64) {
 	a := metric.WithAttributes(attribute.String("result", result))
@@ -402,6 +559,39 @@ func (m *Metrics) RecordWebSocketClientDropped(ctx context.Context, reason strin
 func (m *Metrics) SetIngestBatchQueue(requests, capacity, bytes int) {
 	m.SetIngestQueue(int64(requests), int64(capacity))
 	m.ingestBufferedBytes.Store(int64(bytes))
+}
+
+func (m *Metrics) SetSelfIngestBatchQueue(requests, bytes int) {
+	m.selfIngestDepth.Store(int64(requests))
+	m.selfIngestBytes.Store(int64(bytes))
+	updateHighWater(&m.selfIngestHighWater, int64(requests))
+}
+
+func updateHighWater(target *atomic.Int64, value int64) {
+	for old := target.Load(); value > old; old = target.Load() {
+		if target.CompareAndSwap(old, value) {
+			return
+		}
+	}
+}
+
+func (m *Metrics) SetDetectorQueueDepth(depth int) {
+	m.detectorQueueDepth.Store(int64(depth))
+	updateHighWater(&m.detectorQueueHighWater, int64(depth))
+}
+
+func (m *Metrics) SetDetectorDebounceDepth(depth int) {
+	m.detectorDebounceDepth.Store(int64(depth))
+	updateHighWater(&m.detectorDebounceHighWater, int64(depth))
+}
+
+func (m *Metrics) RecordLintSkipped() { m.lintSkipped.Add(context.Background(), 1) }
+
+// AdjustLintQueue counts work waiting for a worker, including a producer
+// blocked on queue admission; each pipeline can contribute one blocked sender.
+func AdjustLintQueue(delta int64) {
+	depth := lintQueueDepth.Add(delta)
+	updateHighWater(&lintQueueHighWater, depth)
 }
 func (m *Metrics) RecordIngestGroup(exports, bytes int) {
 	m.ingestBatchExports.Record(context.Background(), int64(exports))

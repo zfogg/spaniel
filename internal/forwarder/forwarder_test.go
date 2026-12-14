@@ -9,10 +9,11 @@ import (
 	"time"
 )
 
-// waitFor polls cond up to ~500ms before failing the test.
+// waitFor allows the forwarder's five-second HTTP timeout plus scheduling
+// time on a busy test host while returning immediately when work completes.
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(500 * time.Millisecond)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
