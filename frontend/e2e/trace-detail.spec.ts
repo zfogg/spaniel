@@ -16,6 +16,7 @@ const ZERO = '0000000000000000'
 
 function span(o: {
   span_id: string
+  trace_id?: string
   parent_span_id?: string
   service_name?: string
   name?: string
@@ -28,7 +29,7 @@ function span(o: {
   const start = o.start_ns ?? 0
   const dur = o.duration_ns ?? 1_000_000
   return {
-    trace_id: TRACE_ID,
+    trace_id: o.trace_id ?? TRACE_ID,
     span_id: o.span_id,
     parent_span_id: o.parent_span_id ?? ZERO,
     service_name: o.service_name ?? 'api',
@@ -143,8 +144,10 @@ async function stubBackend(page: Page, fx: Fixture) {
 
       // Trace detail — must be checked before the list fallback.
       // Merge spanLinks into the span objects so the waterfall badge works.
-      if (pathname === `/api/traces/${TRACE_ID}`) {
-        const spansWithLinks = (fx.spans ?? []).map((s) => ({
+      const traceMatch = pathname.match(/^\/api\/traces\/([^/]+)$/)
+      if (traceMatch) {
+        const traceSpans = (fx.spans ?? []).filter((s) => s.trace_id === traceMatch[1])
+        const spansWithLinks = traceSpans.map((s) => ({
           ...s,
           links: (fx.spanLinks?.[s.span_id] ?? []).map((l) => ({
             span_id: s.span_id,
@@ -543,25 +546,6 @@ test.describe('Trace detail page', () => {
     await expect(links.getByText('prod…ce-id', { exact: false })).toBeVisible()
   })
 
-  test('clicking an inspector link navigates to the linked trace', async ({ page }) => {
-    const fx = makeTrace() as Fixture
-    fx.spanLinks = {
-      db1: [
-        {
-          linked_trace_id: 'linked-trace-id',
-          linked_span_id: 'linked-span-id',
-          trace_state: '',
-          attributes: '{}',
-        },
-      ],
-    }
-    await stubBackend(page, fx)
-    await page.goto(`/traces/${TRACE_ID}?spanId=db1`)
-
-    await page.getByTestId('span-link-row').first().click()
-    await expect(page).toHaveURL(/\/traces\/linked-trace-id/)
-  })
-
   test('a span with no links does NOT render the links section', async ({ page }) => {
     await stubBackend(page, makeTrace()) // no spanLinks fixture
     await page.goto(`/traces/${TRACE_ID}?spanId=db1`)
@@ -572,25 +556,64 @@ test.describe('Trace detail page', () => {
     await expect(page.getByTestId('span-links')).toHaveCount(0)
   })
 
-  test('incoming links section appears when /incoming-links returns results', async ({ page }) => {
-    const fx = makeTrace() as Fixture
-    fx.incomingLinks = {
-      [TRACE_ID]: [
-        {
-          span_id: 'caller-span',
-          trace_id: 'caller-trace',
-          linked_trace_id: TRACE_ID,
-          linked_span_id: 'db1',
-        },
-      ],
+  test('incoming links belong to the linked span and both directions select their destination', async ({
+    page,
+  }) => {
+    const link = {
+      span_id: 'provision',
+      trace_id: 'room-trace',
+      linked_trace_id: TRACE_ID,
+      linked_span_id: 'admission',
     }
-    await stubBackend(page, fx)
-    await page.goto(`/traces/${TRACE_ID}?spanId=db1`)
+    await stubBackend(page, {
+      spans: [
+        span({ span_id: 'root', name: 'queue request', duration_ns: 10_000_000 }),
+        span({ span_id: 'admission', parent_span_id: 'root', name: 'queue admission' }),
+        span({ trace_id: link.trace_id, span_id: link.span_id, name: 'room provisioning' }),
+      ],
+      spanEvents: { root: [{ time_ns: 0, name: 'queue request started', attributes: '{}' }] },
+      spanLinks: { [link.span_id]: [link] },
+      incomingLinks: { [TRACE_ID]: [link] },
+    })
+    await page.goto(`/traces/${TRACE_ID}?spanId=admission`)
 
-    const links = page.getByTestId('span-links')
-    await expect(links).toBeVisible()
-    await expect(links.getByText('incoming links', { exact: true })).toBeVisible()
-    await expect(links.getByText('←', { exact: true })).toBeVisible()
+    const inspector = page.getByTestId('span-inspector')
+    const rows = page.getByTestId('waterfall-span-row')
+    const linkRow = inspector.getByTestId('span-link-row')
+    await expect(inspector.getByText('incoming links', { exact: true })).toBeVisible()
+    await expect(linkRow).toHaveCount(1)
+
+    await rows.filter({ hasText: 'queue request' }).click()
+    await expect(inspector.getByText('queue request started', { exact: true })).toBeVisible()
+    await expect(inspector.getByTestId('span-links')).toHaveCount(0)
+
+    await rows.filter({ hasText: 'queue admission' }).click()
+    await expect(linkRow).toContainText('←')
+    await linkRow.click()
+    await expect(page).toHaveURL(/\/traces\/room-trace\?spanId=provision(?:&|$)/)
+    await expect(inspector.getByText('room provisioning', { exact: true })).toBeVisible()
+
+    await expect(linkRow).toContainText('→')
+    await linkRow.click()
+    await expect(page).toHaveURL(/\/traces\/abc123\?spanId=admission(?:&|$)/)
+    await expect(inspector.getByText('queue admission', { exact: true })).toBeVisible()
+  })
+
+  test('inspector links can select another span in the same trace', async ({ page }) => {
+    await stubBackend(page, {
+      spans: [
+        span({ span_id: 'root', name: 'source span', duration_ns: 10_000_000 }),
+        span({ span_id: 'child', parent_span_id: 'root', name: 'linked span' }),
+      ],
+      spanLinks: { root: [{ linked_trace_id: TRACE_ID, linked_span_id: 'child' }] },
+    })
+    await page.goto(`/traces/${TRACE_ID}?spanId=root`)
+
+    const inspector = page.getByTestId('span-inspector')
+    await inspector.getByTestId('span-link-row').click()
+    await expect(inspector.getByText('linked span', { exact: true })).toBeVisible()
+    await page.goBack()
+    await expect(inspector.getByText('source span', { exact: true })).toBeVisible()
   })
 
   test('a span with links shows the chain badge on its waterfall row', async ({ page }) => {
@@ -735,7 +758,7 @@ test('live trace updates include lint, issues, links and the selected inspector 
   await expect(inspector.locator('[data-kind="slow_span"]')).toBeVisible()
   await expect(inspector.getByTestId('span-links').getByRole('link')).toHaveAttribute(
     'href',
-    '/traces/linked-live-trace',
+    '/traces/linked-live-trace?spanId=linked-span',
   )
   await inspector.getByRole('button', { name: 'logs', exact: true }).click()
   await expect(inspector.getByText('no logs for this span', { exact: true })).toBeVisible()

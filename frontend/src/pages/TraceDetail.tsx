@@ -2,7 +2,7 @@ import { useLiveTrace } from '@/lib/use-live-trace'
 import TraceLogPanel from '@/components/TraceLogPanel'
 import { TRACE_LOG_PREFETCH_SIZE } from '@/lib/trace-logs'
 import { useEffect, useRef, useState } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useLocation, useParams, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { qk } from '@/lib/query'
 import { api } from '@/lib/api'
@@ -80,6 +80,7 @@ function HeaderButton({
 
 export default function TraceDetail() {
   const { traceId } = useParams<{ traceId: string }>()
+  const { key: locationKey } = useLocation()
   useLiveTrace(traceId)
   const navigate = useNavigate()
   const [copied, setCopied] = useState(false)
@@ -211,7 +212,7 @@ export default function TraceDetail() {
       ) : (
         <div className="relative min-h-0 flex-1 overflow-hidden pb-9">
           <TraceWaterfall
-            key={traceId}
+            key={locationKey}
             spans={spans}
             warnings={warnings}
             issues={issues}

@@ -220,7 +220,7 @@ function SpanLinksList({ spanId, traceId }: { spanId: string; traceId: string })
     },
   })
   const outbound = span.data?.links ?? []
-  const incoming = links.data ?? []
+  const incoming = links.data?.filter((link) => link.linked_span_id === spanId) ?? []
   const loading = span.isPending || links.isPending
 
   if (loading) {
@@ -277,7 +277,7 @@ function SpanLinkRow({
     targetTrace.length > 12 ? `${targetTrace.slice(0, 4)}…${targetTrace.slice(-5)}` : targetTrace
   return (
     <Link
-      to={`/traces/${encodeURIComponent(targetTrace)}`}
+      to={`/traces/${encodeURIComponent(targetTrace)}?spanId=${encodeURIComponent(targetSpan)}`}
       className={`flex items-baseline gap-2 py-1 no-underline ${last ? '' : 'border-b border-[var(--line2)]'}`}
       data-testid="span-link-row"
     >
