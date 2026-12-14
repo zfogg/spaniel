@@ -173,6 +173,11 @@ func preserveLargeIntegers(v any) any {
 func widenIntegerSchemas(v any) {
 	switch x := v.(type) {
 	case map[string]any:
+		// Interface-valued SQL cells infer an unrestricted boolean schema. Some
+		// MCP clients require schema objects, so express the same constraint as {}.
+		if items, ok := x["items"].(bool); ok && items {
+			x["items"] = map[string]any{}
+		}
 		if kind, ok := x["type"].(string); ok && kind == "integer" {
 			x["type"] = []string{"integer", "string"}
 		} else if kinds, ok := x["type"].([]any); ok {

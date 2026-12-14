@@ -83,8 +83,9 @@ func TestMCPInspector(t *testing.T) {
 				t.Errorf("TOON tool result missing %q:\n%s", want, text)
 			}
 		}
-		if _, exists := result["structuredContent"]; exists {
-			t.Error("tool response unexpectedly duplicated TOON as structuredContent")
+		structured := objectField(t, result, "structuredContent")
+		if stringField(t, structured, "version") != "inspector-integration" || stringField(t, structured, "active_session_label") != "inspector-session" || structured["writes_enabled"] != false {
+			t.Errorf("structuredContent does not match TOON result: %#v", structured)
 		}
 	})
 

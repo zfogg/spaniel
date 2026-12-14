@@ -53,6 +53,20 @@ func TestQuerySQL_Select(t *testing.T) {
 	}
 }
 
+func TestQuerySQL_ScalarAndNullCells(t *testing.T) {
+	cs, _ := connect(t, Options{Version: "t"})
+	out := callStructured[QuerySQLOutput](t, cs, "query_sql", map[string]any{
+		"sql": "SELECT 42 AS n, 'hello' AS s, true AS b, NULL AS missing",
+	})
+	if len(out.Rows) != 1 || len(out.Rows[0]) != 4 {
+		t.Fatalf("rows = %#v, want one row with four cells", out.Rows)
+	}
+	row := out.Rows[0]
+	if fmt.Sprint(row[0]) != "42" || row[1] != "hello" || row[2] != true || row[3] != nil {
+		t.Fatalf("cells = %#v, want 42, hello, true, null", row)
+	}
+}
+
 func TestQuerySQL_GroupBy(t *testing.T) {
 	cs, store := connect(t, Options{Version: "t"})
 	seedTrace(t, store, store.ActiveSessionID())
