@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
@@ -52,7 +53,13 @@ type GRPCReceiver struct {
 }
 
 func NewGRPCReceiver(pipeline *ingestion.Pipeline, opts ...grpc.ServerOption) *GRPCReceiver {
-	opts = append([]grpc.ServerOption{grpc.StatsHandler(newOTLPStatsHandler())}, opts...)
+	// A durable flush can leave an active stream silent past the observed
+	// one-minute TCP idle reset. HTTP/2 PING keeps both directions active
+	// independently of the storage worker and the export deadline.
+	opts = append([]grpc.ServerOption{
+		grpc.StatsHandler(newOTLPStatsHandler()),
+		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 20 * time.Second, Timeout: 90 * time.Second}),
+	}, opts...)
 	srv := grpc.NewServer(opts...)
 	r := &GRPCReceiver{pipeline: pipeline, server: srv}
 	ptraceotlp.RegisterGRPCServer(srv, &traceServer{pipeline: pipeline})
