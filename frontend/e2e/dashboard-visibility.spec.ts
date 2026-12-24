@@ -102,10 +102,76 @@ test('dashboard panels query once, pause while hidden, and resume without resett
   expect(panels).toHaveLength(before + 1)
   await page.getByRole('button', { name: 'Telemetry', exact: true }).click()
   await page.getByRole('menuitem', { name: 'Logs', exact: true }).click()
+  await expect(page.getByText('No logs yet')).toBeVisible()
   const afterLeaving = panels.length
   send?.({ type: 'span', payload: {}, timestamp_ns: 99 })
   await page.clock.runFor(35_000)
   expect(panels).toHaveLength(afterLeaving)
+})
+
+test('dashboard stops querying while a lazy route is loading', async ({ page }) => {
+  await page.clock.install()
+  let queries = 0
+  let send: ((event: object) => void) | undefined
+  let releaseRoute!: () => void
+  let routeRequested!: () => void
+  const routePending = new Promise<void>((resolve) => (routeRequested = resolve))
+  const routeRelease = new Promise<void>((resolve) => (releaseRoute = resolve))
+  await page.route(
+    /\/(?:src\/pages\/LogViewer\.tsx|assets\/LogViewer-[^/]+\.js)(?:\?.*)?$/,
+    async (route) => {
+      routeRequested()
+      await routeRelease
+      await route.continue()
+    },
+  )
+  await page.routeWebSocket('**/ws', (socket) => {
+    send = (event) => socket.send(JSON.stringify(event))
+  })
+  await page.route(/^https?:\/\/[^/]+\/api\//, async (route) => {
+    const path = new URL(route.request().url()).pathname
+    let data: unknown = []
+    if (path === '/api/dashboards')
+      data = [
+        {
+          id: 'delayed-dashboard',
+          name: 'Delayed transition',
+          variables: [],
+          panels: [
+            {
+              id: 'count',
+              dashboard_id: 'delayed-dashboard',
+              title: 'Delayed result',
+              display_type: 'single_value',
+              query_sql: 'SELECT 42 AS value',
+              query_version: 1,
+              settings_json: '{}',
+              layout_json: '{}',
+              position: 0,
+            },
+          ],
+        },
+      ]
+    else if (path.endsWith('/query-preview')) {
+      queries++
+      data = { columns: ['value'], rows: [{ value: 42 }], truncated: false, query_version: 1 }
+    } else if (path === '/api/sessions/active') data = { id: 'session', label: 'Session' }
+    await route.fulfill({ json: { data } })
+  })
+  await page.goto('/dashboards')
+  await expect(page.getByText('42', { exact: true }).first()).toBeVisible()
+  await page.getByRole('button', { name: 'Telemetry', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Logs', exact: true }).click()
+  await routePending
+  try {
+    const before = queries
+    send?.({ type: 'span', payload: {}, timestamp_ns: 99 })
+    await page.clock.runFor(35_000)
+    expect(queries).toBe(before)
+  } finally {
+    releaseRoute()
+  }
+  await expect(page.getByText('No logs yet')).toBeVisible()
 })
 
 test('a dashboard opened in a hidden tab waits for its first viewer', async ({ page }) => {

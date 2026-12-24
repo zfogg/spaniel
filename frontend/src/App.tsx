@@ -1,7 +1,15 @@
 import { AuthenticationGate } from './components/AuthenticationGate'
 import { usePeriodicRefresh } from './lib/display-preferences'
 import { SERVICE_COLORS_EVENT } from '@/lib/service-color'
-import { BrowserRouter, Routes, Route, NavLink, Link, Navigate } from 'react-router-dom'
+import {
+  BrowserRouter,
+  Routes,
+  Route,
+  NavLink,
+  Link,
+  Navigate,
+  useLocation,
+} from 'react-router-dom'
 import { useTheme } from 'next-themes'
 import { useQuery } from '@tanstack/react-query'
 import { Moon, Sun, Search } from 'lucide-react'
@@ -279,6 +287,7 @@ function Chrome() {
 // ── App ───────────────────────────────────────────────────────────────────────
 
 function AppShell() {
+  const location = useLocation()
   const [, refreshColors] = useState(0)
   useEffect(() => {
     const refresh = () => refreshColors((n) => n + 1)
@@ -308,6 +317,7 @@ function AppShell() {
       <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <RouteErrorBoundary>
           <Suspense
+            key={location.pathname}
             fallback={
               <div role="status" className="p-6">
                 Loading…
