@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -237,6 +238,37 @@ func TestSharedBatchFailuresReachEveryExporter(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSharedBatchLongSwap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newIngestBatcher(func(context.Context, bool) error { return nil }, func() {})
+		b.window = 0
+		b.limitRequests = 1
+		open := time.Now().Add(95 * time.Second)
+		b.beginWrite = func() bool { return !time.Now().Before(open) }
+		b.endWrite = func() {}
+		run := func(context.Context) error { return nil }
+		w, err := b.enqueue(t.Context(), 1, 1, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		if _, err := b.enqueue(t.Context(), 1, 1, run); !errors.Is(err, ErrIngestBusy) {
+			t.Fatalf("lost charge during swap: %v", err)
+		}
+		if err := b.wait(w); err != nil {
+			t.Fatal(err)
+		}
+		open = time.Now().Add(10 * time.Minute)
+		w, err = b.enqueue(t.Context(), 1, 1, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.wait(w); !errors.Is(err, ErrIngestMaintenance) {
+			t.Fatalf("unbounded swap: %v", err)
+		}
+	})
 }
 
 func TestSharedBatchWaitsForSwap(t *testing.T) {

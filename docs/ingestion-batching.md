@@ -28,7 +28,7 @@ of protobuf payload. This is a payload accounting limit, not an exact heap
 limit: decoded pdata, HTTP bodies and deferred notifications have overhead.
 The internal self-telemetry coordinator has its own 256-request, 64 MiB bound.
 The existing HTTP body and gRPC message limits also apply before admission.
-During a physical retention swap the coordinator waits up to eight seconds
+During a physical retention swap the coordinator waits up to five minutes
 for the write gate while keeping requests charged against both limits.
 Cancellation releases unstarted work. Shutdown and prolonged maintenance
 retain retryable responses. Hard storage caps still apply.

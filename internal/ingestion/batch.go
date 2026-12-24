@@ -249,7 +249,9 @@ func (b *ingestBatcher) acquire(group []*batchWork) bool {
 	if b.beginWrite() {
 		return true
 	}
-	deadline := time.Now().Add(8 * time.Second)
+	// Physical copies are indivisible. The proactive phase budget does
+	// not bound the time DuckDB needs to copy and reopen a large file.
+	deadline := time.Now().Add(5 * time.Minute)
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
 	for time.Now().Before(deadline) {
