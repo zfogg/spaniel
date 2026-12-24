@@ -32,7 +32,7 @@ brew install zfogg/tap/spaniel
 go install github.com/zfogg/spaniel/cmd/spaniel@latest
 
 # Docker
-docker run -p 8080:8080 -p 4317:4317 -p 4318:4318 ghcr.io/zfogg/spaniel:latest
+docker run -p 8080:8080 -p 4317:4317 -p 4318:4318 -v spaniel-data:/data ghcr.io/zfogg/spaniel:latest
 ```
 
 ## Quickstart
@@ -69,6 +69,22 @@ spaniel run -- ./my-server
 
 Use `spaniel record -- <cmd>` to also mark the run as a baseline and pop open
 the diff view when it finishes.
+
+---
+
+## Why not Grafana / Jaeger / Datadog?
+
+| | spaniel | Grafana LGTM | Jaeger | Datadog |
+|---|---|---|---|---|
+| Single binary | ✓ | ✗ (4+ containers) | ✗ | ✗ |
+| Zero config | ✓ | ✗ | ✗ | ✗ |
+| N+1 detection | ✓ | ✗ | ✗ | paid |
+| Semconv linter | ✓ | ✗ | ✗ | ✗ |
+| Session diff | ✓ | ✗ | ✗ | ✗ |
+| Local only / private | ✓ | ✓ | ✓ | ✗ |
+| Cost | free | free | free | expensive |
+
+spaniel is specifically built for the **local development loop**, not production monitoring. Use it on your laptop. Use Grafana or Datadog in prod.
 
 ---
 
@@ -179,19 +195,21 @@ Spaniel speaks [MCP](https://modelcontextprotocol.io) over a streamable-HTTP end
 spaniel is a single self-contained binary. No external services, no sidecar processes.
 
 - **OTLP receiver** — accepts traces/logs/metrics over gRPC (`:4317`) and HTTP (`:4318`)
-- **DuckDB** — stores everything locally in `~/.spaniel/spaniel.duckdb`; persists across restarts
+- **DuckDB** — stores telemetry in `/data/spaniel.duckdb` in Docker, or `~/.spaniel/spaniel.duckdb` when run natively; Docker data persists in the mounted volume
 - **Ingestion pipeline** — normalizes, lints, runs detectors, publishes live updates via WebSocket
 - **Embedded React UI** — served from the binary itself; opens in your browser at `http://localhost:8080`
 
 ```
 your app  ──OTLP──►  spaniel :4317/:4318
                          │
-                      DuckDB  (~/.spaniel/)
+                      DuckDB  (/data/ in Docker)
                          │
                     React UI  :8080
 ```
 
-Data retention defaults to 7 days and 400 MB; old sessions are pruned automatically. Configure with `~/.spaniel/config.yaml` or flags.
+The Docker example mounts the named volume `spaniel-data` at `/data`, so the database survives container replacement. Native installations use `~/.spaniel/spaniel.duckdb` by default; the path can be changed with `--db-path` or configuration.
+
+Data retention defaults to 7 days and 400 MB; old sessions are pruned automatically. Configure with `~/.spaniel/config.yaml` (or `/data/.spaniel/config.yaml` in Docker) or flags.
 
 A few things for the paranoid and the high-volume:
 
@@ -648,22 +666,6 @@ volumes:
 ```
 
 One engineer adds this. The whole team gets local observability. No individual setup required.
-
----
-
-## Why not Grafana / Jaeger / Datadog?
-
-| | spaniel | Grafana LGTM | Jaeger | Datadog |
-|---|---|---|---|---|
-| Single binary | ✓ | ✗ (4+ containers) | ✗ | ✗ |
-| Zero config | ✓ | ✗ | ✗ | ✗ |
-| N+1 detection | ✓ | ✗ | ✗ | paid |
-| Semconv linter | ✓ | ✗ | ✗ | ✗ |
-| Session diff | ✓ | ✗ | ✗ | ✗ |
-| Local only / private | ✓ | ✓ | ✓ | ✗ |
-| Cost | free | free | free | expensive |
-
-spaniel is specifically built for the **local development loop**, not production monitoring. Use it on your laptop. Use Grafana or Datadog in prod.
 
 ---
 
