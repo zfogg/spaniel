@@ -10,13 +10,58 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/zfogg/spaniel/internal/goroutine"
 	"github.com/zfogg/spaniel/internal/ingestion/detectors"
 	"github.com/zfogg/spaniel/internal/storage"
 )
 
 const metricSeriesLimit = storage.MetricSeriesLimit
+
+// Only immutable stream identities cross the durability barrier. Never
+// retain the exporting request, its pdata or its cancellation deadline.
+type cardinalityQueue struct {
+	mu      sync.Mutex
+	jobs    chan func()
+	closed  bool
+	workers sync.WaitGroup
+}
+
+func (q *cardinalityQueue) submit(job func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return
+	}
+	if q.jobs == nil {
+		q.jobs = make(chan func(), 4096)
+		q.workers.Add(1)
+		goroutine.Go(func() {
+			defer q.workers.Done()
+			for run := range q.jobs {
+				run()
+			}
+		}, "subsystem", "metric-cardinality")
+	}
+	select {
+	case q.jobs <- job:
+	default:
+		// Diagnostic only. A subsequent evaluation can read the same durable history.
+		slog.Warn("metric cardinality queue full")
+	}
+}
+
+func (q *cardinalityQueue) close() {
+	q.mu.Lock()
+	if !q.closed && q.jobs != nil {
+		close(q.jobs)
+	}
+	q.closed = true
+	q.mu.Unlock()
+	q.workers.Wait()
+}
 
 type metricEvaluationSlot struct {
 	key uint64
@@ -58,9 +103,14 @@ func (p *Pipeline) scheduleMetricCardinality(ctx context.Context, session, servi
 	p.metricEvaluationMu.Unlock()
 	epoch := p.store.MetricCatalogEpoch()
 	p.afterPersist(ctx, func() {
-		if p.store.MetricCatalogEpoch() == epoch {
-			p.evaluateMetricCardinality(ctx, session, service, name, now)
-		}
+		p.cardinality.submit(func() {
+			if p.store.MetricCatalogEpoch() != epoch {
+				return
+			}
+			diagnostic, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			p.evaluateMetricCardinality(diagnostic, session, service, name, now)
+		})
 	})
 }
 

@@ -243,14 +243,48 @@ func effects(ctx context.Context) *batchEffects {
 	return v
 }
 
+// Keep the group charged to the existing request and byte limits during
+// a swap. Never hold a read lease while waiting for the writer to finish.
+func (b *ingestBatcher) acquire(group []*batchWork) bool {
+	if b.beginWrite() {
+		return true
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for time.Now().Before(deadline) {
+		b.mu.Lock()
+		active := false
+		for _, w := range group {
+			if !w.finished && w.ctx.Err() == nil {
+				active = true
+				break
+			}
+		}
+		stop := b.closed || b.draining || !active
+		b.mu.Unlock()
+		if stop {
+			return false
+		}
+		<-tick.C
+		if b.beginWrite() {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *ingestBatcher) execute(group []*batchWork) {
 	writeHeld := false
 	if b.beginWrite != nil {
-		if !b.beginWrite() {
+		if !b.acquire(group) {
 			b.mu.Lock()
 			for _, w := range group {
 				if !w.finished {
-					w.err = ErrIngestMaintenance
+					w.err = w.ctx.Err()
+					if w.err == nil {
+						w.err = ErrIngestMaintenance
+					}
 					b.release(w)
 				}
 			}
@@ -446,6 +480,7 @@ func (p *Pipeline) Close(ctx context.Context) error {
 		p.detectors.close()
 		p.lintWorkers.Wait()
 		p.poolMetrics.close()
+		p.cardinality.close()
 		close(done)
 	}()
 	select {

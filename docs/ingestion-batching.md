@@ -28,6 +28,17 @@ of protobuf payload. This is a payload accounting limit, not an exact heap
 limit: decoded pdata, HTTP bodies and deferred notifications have overhead.
 The internal self-telemetry coordinator has its own 256-request, 64 MiB bound.
 The existing HTTP body and gRPC message limits also apply before admission.
+During a physical retention swap the coordinator waits up to eight seconds
+for the write gate while keeping requests charged against both limits.
+Cancellation releases unstarted work. Shutdown and prolonged maintenance
+retain retryable responses. Hard storage caps still apply.
+
+Metric ingestion registers fresh identities in chunks of up to 256 points
+before appending them. After a successful flush, a single background worker
+evaluates cardinality history. Its 4,096 queued diagnostics carry stream
+identities only. Overflow skips a diagnostic until a later evaluation and
+does not discard metric points.
+
 Admission overflow returns retryable HTTP 503 or gRPC RESOURCE_EXHAUSTED.
 Shutdown rejection returns HTTP 503 or gRPC UNAVAILABLE. HTTP responses supply
 a one-second Retry-After; gRPC queue exhaustion includes RetryInfo so exporters

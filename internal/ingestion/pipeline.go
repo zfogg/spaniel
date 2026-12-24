@@ -64,6 +64,7 @@ type Pipeline struct {
 	metricSeries       *metricSeriesLimiter
 	metricSeriesMu     sync.Mutex
 	metricSeriesEpoch  uint64
+	cardinality        cardinalityQueue
 	metricEvaluationMu sync.Mutex
 	metricEvaluation   [4096]metricEvaluationSlot
 	poolMetrics        poolMetricQueue

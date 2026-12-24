@@ -239,6 +239,46 @@ func TestSharedBatchFailuresReachEveryExporter(t *testing.T) {
 	}
 }
 
+func TestSharedBatchWaitsForSwap(t *testing.T) {
+	var attempts, writes, releases atomic.Int32
+	b := newIngestBatcher(func(context.Context, bool) error { return nil }, func() {})
+	b.window = 0
+	b.beginWrite = func() bool { return attempts.Add(1) > 2 }
+	b.endWrite = func() { releases.Add(1) }
+	w, err := b.enqueue(t.Context(), 1, 1, func(context.Context) error { writes.Add(1); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitBatch(t, b, w); err != nil || writes.Load() != 1 || releases.Load() != 1 {
+		t.Fatalf("swap: %v writes=%d releases=%d", err, writes.Load(), releases.Load())
+	}
+}
+
+func TestSharedBatchSlowCardinalityDoesNotDelayAck(t *testing.T) {
+	var q cardinalityQueue
+	unblock := make(chan struct{})
+	defer q.close()
+	defer close(unblock)
+	started := make(chan struct{})
+	b := newIngestBatcher(func(context.Context, bool) error { return nil }, func() {})
+	b.window = 0
+	w, err := b.enqueue(t.Context(), 1, 1, func(ctx context.Context) error {
+		effects(ctx).after = append(effects(ctx).after, func() { q.submit(func() { close(started); <-unblock }) })
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitBatch(t, b, w); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("diagnostic never started")
+	}
+}
+
 func TestSharedBatchRejectsWhilePhysicalRewriteOwnsStorage(t *testing.T) {
 	b := newIngestBatcher(func(context.Context, bool) error {
 		t.Error("rejected group flushed")

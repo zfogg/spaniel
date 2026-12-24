@@ -26,88 +26,13 @@ var indexedMetricAttributes = map[string]struct{}{
 // ingestMetrics walks the OTLP tree without changing the metric model. Every
 // OTLP data point becomes exactly one storage row.
 func (p *Pipeline) ingestMetricsTree(ctx context.Context, md pmetric.Metrics, sessionID string, catalogOnly bool) error {
-	pointsSeen := 0
-	defer func() { p.tp.addMetrics(pointsSeen) }()
-	for i := 0; i < md.ResourceMetrics().Len(); i++ {
-		rm := md.ResourceMetrics().At(i)
-		svc, resource := serviceNameFromAttrs(rm.Resource().Attributes()), mapToJSON(rm.Resource().Attributes())
-		for j := 0; j < rm.ScopeMetrics().Len(); j++ {
-			sm := rm.ScopeMetrics().At(j)
-			scope := sm.Scope()
-			for k := 0; k < sm.Metrics().Len(); k++ {
-				m := sm.Metrics().At(k)
-				pts := metricDataPointCount(m)
-				if !p.sampler.DecideMetric() {
-					p.sampler.Counters.bumpMetrics(int64(pts))
-					continue
-				}
-				pointsSeen += pts
-				if err := p.storeMetric(ctx, m, svc, resource, scope.Name(), scope.Version(), sm.SchemaUrl(), mapToJSON(scope.Attributes()), sessionID, catalogOnly); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func metricDataPointCount(m pmetric.Metric) int {
-	switch m.Type() {
-	case pmetric.MetricTypeGauge:
-		return m.Gauge().DataPoints().Len()
-	case pmetric.MetricTypeSum:
-		return m.Sum().DataPoints().Len()
-	case pmetric.MetricTypeHistogram:
-		return m.Histogram().DataPoints().Len()
-	case pmetric.MetricTypeExponentialHistogram:
-		return m.ExponentialHistogram().DataPoints().Len()
-	case pmetric.MetricTypeSummary:
-		return m.Summary().DataPoints().Len()
-	}
-	return 0
-}
-
-func (p *Pipeline) storeMetric(ctx context.Context, m pmetric.Metric, svc, resource, scopeName, scopeVersion, scopeSchemaURL, scopeAttributes, sessionID string, catalogOnly bool) error {
 	limiter, err := p.currentMetricSeriesLimiter()
 	if err != nil {
 		return err
 	}
 	// Keep both the ingest parent and the self-telemetry suppression marker.
 	storeDB := p.store.WithContext(ctx)
-	base := func(metricType string, attrs pcommon.Map, start, timestamp pcommon.Timestamp, flags pmetric.DataPointFlags, exemplars pmetric.ExemplarSlice) *storage.Metric {
-		attrsJSON, seriesAttrs, limitedAttrs := metricAttributes(attrs)
-		stream := sessionID + "\x00" + svc + "\x00" + m.Name()
-		admitted, fresh := limiter.Admit(stream, seriesAttrs)
-		if !admitted {
-			seriesAttrs = "{}"
-			telemetry.Catalog().RecordCardinalityLimited(ctx, "new_series_budget", 1)
-			telemetry.Catalog().RecordIngestSeriesLimited(ctx, "metrics")
-		}
-		if limitedAttrs > 0 {
-			telemetry.Catalog().RecordCardinalityLimited(ctx, "attribute_not_indexed", int64(limitedAttrs))
-		}
-		return &storage.Metric{Name: m.Name(), Description: m.Description(), Unit: m.Unit(), Type: metricType,
-			StartTimestampNs: int64(start), TimestampNs: int64(timestamp), Flags: uint32(flags),
-			Attributes: attrsJSON, Resource: resource, SeriesAttributes: seriesAttrs,
-			SeriesKey: m.Name() + "\x00" + svc + "\x00" + seriesAttrs, ScopeName: scopeName, ScopeVersion: scopeVersion, ScopeSchemaURL: scopeSchemaURL, ScopeAttributes: scopeAttributes,
-			Exemplars: exemplarsToJSON(exemplars), ServiceName: svc, SessionID: sessionID, SeriesNew: admitted && fresh}
-	}
-	store := func(row *storage.Metric) error {
-		if row.SeriesNew {
-			// This is intentionally outside the hot point table: it is a small,
-			// durable catalog of identities that were allowed to become series.
-			// Raw point attributes remain in metrics regardless of this decision.
-			inserted, err := storeDB.RecordMetricSeries(row.SessionID, row.ServiceName, row.Name, row.SeriesAttributes, row.TimestampNs)
-			if err != nil {
-				limiter.Forget(row.SessionID+"\x00"+row.ServiceName+"\x00"+row.Name, row.SeriesAttributes)
-				return err
-			}
-			if inserted {
-				if count, err := storeDB.ActiveMetricSeries(); err == nil {
-					telemetry.Catalog().SetActiveSeries(count)
-				}
-			}
-		}
+	appendPoint := func(row *storage.Metric) error {
 		if err := p.store.AppendMetric(row); err != nil {
 			return err
 		}
@@ -132,6 +57,101 @@ func (p *Pipeline) storeMetric(ctx context.Context, m pmetric.Metric, svc, resou
 		return nil
 	}
 
+	// Bound staging even for a single large histogram export. Register all
+	// fresh series in one statement per chunk instead of two queries per point.
+	const chunk = 256
+	var points, fresh []*storage.Metric
+	flush := func() error {
+		if len(fresh) > 0 {
+			if err := storeDB.RecordMetricSeriesBatch(fresh); err != nil {
+				for _, row := range fresh {
+					limiter.Forget(row.SessionID+"\x00"+row.ServiceName+"\x00"+row.Name, row.SeriesAttributes)
+				}
+				return err
+			}
+			if count, err := storeDB.ActiveMetricSeries(); err == nil {
+				telemetry.Catalog().SetActiveSeries(count)
+			}
+			fresh = fresh[:0]
+		}
+		for _, row := range points {
+			if err := appendPoint(row); err != nil {
+				return err
+			}
+		}
+		points = points[:0]
+		return nil
+	}
+	store := func(row *storage.Metric) error {
+		if row.SeriesNew {
+			fresh = append(fresh, row)
+		}
+		points = append(points, row)
+		if len(points) == chunk {
+			return flush()
+		}
+		return nil
+	}
+	pointsSeen := 0
+	defer func() { p.tp.addMetrics(pointsSeen) }()
+	for i := 0; i < md.ResourceMetrics().Len(); i++ {
+		rm := md.ResourceMetrics().At(i)
+		svc, resource := serviceNameFromAttrs(rm.Resource().Attributes()), mapToJSON(rm.Resource().Attributes())
+		for j := 0; j < rm.ScopeMetrics().Len(); j++ {
+			sm := rm.ScopeMetrics().At(j)
+			scope := sm.Scope()
+			for k := 0; k < sm.Metrics().Len(); k++ {
+				m := sm.Metrics().At(k)
+				pts := metricDataPointCount(m)
+				if !p.sampler.DecideMetric() {
+					p.sampler.Counters.bumpMetrics(int64(pts))
+					continue
+				}
+				pointsSeen += pts
+				if err := storeMetric(ctx, limiter, store, m, svc, resource, scope.Name(), scope.Version(), sm.SchemaUrl(), mapToJSON(scope.Attributes()), sessionID); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return flush()
+}
+
+func metricDataPointCount(m pmetric.Metric) int {
+	switch m.Type() {
+	case pmetric.MetricTypeGauge:
+		return m.Gauge().DataPoints().Len()
+	case pmetric.MetricTypeSum:
+		return m.Sum().DataPoints().Len()
+	case pmetric.MetricTypeHistogram:
+		return m.Histogram().DataPoints().Len()
+	case pmetric.MetricTypeExponentialHistogram:
+		return m.ExponentialHistogram().DataPoints().Len()
+	case pmetric.MetricTypeSummary:
+		return m.Summary().DataPoints().Len()
+	}
+	return 0
+}
+
+func storeMetric(ctx context.Context, limiter *metricSeriesLimiter, store func(*storage.Metric) error, m pmetric.Metric, svc, resource, scopeName, scopeVersion, scopeSchemaURL, scopeAttributes, sessionID string) error {
+	base := func(metricType string, attrs pcommon.Map, start, timestamp pcommon.Timestamp, flags pmetric.DataPointFlags, exemplars pmetric.ExemplarSlice) *storage.Metric {
+		attrsJSON, seriesAttrs, limitedAttrs := metricAttributes(attrs)
+		stream := sessionID + "\x00" + svc + "\x00" + m.Name()
+		admitted, fresh := limiter.Admit(stream, seriesAttrs)
+		if !admitted {
+			seriesAttrs = "{}"
+			telemetry.Catalog().RecordCardinalityLimited(ctx, "new_series_budget", 1)
+			telemetry.Catalog().RecordIngestSeriesLimited(ctx, "metrics")
+		}
+		if limitedAttrs > 0 {
+			telemetry.Catalog().RecordCardinalityLimited(ctx, "attribute_not_indexed", int64(limitedAttrs))
+		}
+		return &storage.Metric{Name: m.Name(), Description: m.Description(), Unit: m.Unit(), Type: metricType,
+			StartTimestampNs: int64(start), TimestampNs: int64(timestamp), Flags: uint32(flags),
+			Attributes: attrsJSON, Resource: resource, SeriesAttributes: seriesAttrs,
+			SeriesKey: m.Name() + "\x00" + svc + "\x00" + seriesAttrs, ScopeName: scopeName, ScopeVersion: scopeVersion, ScopeSchemaURL: scopeSchemaURL, ScopeAttributes: scopeAttributes,
+			Exemplars: exemplarsToJSON(exemplars), ServiceName: svc, SessionID: sessionID, SeriesNew: admitted && fresh}
+	}
 	switch m.Type() {
 	case pmetric.MetricTypeGauge:
 		for i := 0; i < m.Gauge().DataPoints().Len(); i++ {

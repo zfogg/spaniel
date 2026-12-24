@@ -30,18 +30,27 @@ type MetricSeriesCatalog struct {
 }
 
 func (d *DB) RecordMetricSeries(sessionID, service, name, attrs string, timestampNs int64) (bool, error) {
-	seriesKey := sha256.Sum256([]byte(name + "\x00" + service + "\x00" + attrs))
+	err := d.RecordMetricSeriesBatch([]*Metric{{SessionID: sessionID, ServiceName: service, Name: name, SeriesAttributes: attrs, TimestampNs: timestampNs}})
+	return err == nil, err
+}
+
+// RecordMetricSeriesBatch persists newly admitted identities before their points.
+func (d *DB) RecordMetricSeriesBatch(rows []*Metric) error {
+	entries := make([]*model.MetricSeriesCatalog, 0, len(rows))
 	admittedAt := time.Now().UnixNano()
-	entry := &model.MetricSeriesCatalog{
-		SessionID: sessionID, ServiceName: service, Name: name,
-		SeriesKey: fmt.Sprintf("%x", seriesKey[:]), SeriesAttributes: attrs,
-		FirstTimestampNs: timestampNs, LastTimestampNs: timestampNs, PointCount: 1,
-		AdmittedAtNs: &admittedAt,
+	for _, r := range rows {
+		sessionID, service, name, attrs, timestampNs := r.SessionID, r.ServiceName, r.Name, r.SeriesAttributes, r.TimestampNs
+		seriesKey := sha256.Sum256([]byte(name + "\x00" + service + "\x00" + attrs))
+
+		entry := &model.MetricSeriesCatalog{
+			SessionID: sessionID, ServiceName: service, Name: name,
+			SeriesKey: fmt.Sprintf("%x", seriesKey[:]), SeriesAttributes: attrs,
+			FirstTimestampNs: timestampNs, LastTimestampNs: timestampNs, PointCount: 1,
+			AdmittedAtNs: &admittedAt,
+		}
+		entries = append(entries, entry)
 	}
-	if err := d.namedQuery("RecordMetricSeries").MetricSeriesCatalog.Clauses(clause.OnConflict{DoNothing: true}).Create(entry); err != nil {
-		return false, err
-	}
-	return true, nil
+	return d.namedQuery("RecordMetricSeries").MetricSeriesCatalog.Clauses(clause.OnConflict{DoNothing: true}).Create(entries...)
 }
 
 func (d *DB) MetricSeriesCatalog() ([]MetricSeriesCatalog, error) {

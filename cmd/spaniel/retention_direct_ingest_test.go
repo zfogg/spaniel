@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,10 +80,19 @@ func testPhysicalPruningDirectOTLP(t *testing.T, requireLowWater bool) {
 		// the real file is replaced. Retryable maintenance responses are retried
 		// directly, without a collector or proxy hiding timeouts or other errors.
 		at := time.Now().UnixNano()
+		// Exercise a full SDK log batch and a many-stream periodic metric export.
+		logs := make([]string, 512)
+		for i := range logs {
+			logs[i] = fmt.Sprintf(`{"timeUnixNano":"%d","body":{"stringValue":"newest-prune-probe"}}`, at+int64(i))
+		}
+		metrics := make([]string, 1024)
+		for i := range metrics {
+			metrics[i] = fmt.Sprintf(`{"name":"newest_prune_probe_%d","gauge":{"dataPoints":[{"timeUnixNano":"%d","asDouble":1}]}}`, i, at)
+		}
 		for signal, payload := range map[string]string{
 			"traces":  fmt.Sprintf(`{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"direct-prune"}}]},"scopeSpans":[{"spans":[{"traceId":"%032x","spanId":"%016x","name":"newest","startTimeUnixNano":"%d","endTimeUnixNano":"%d"}]}]}]}`, phase+10000, phase+10000, at, at+1),
-			"logs":    fmt.Sprintf(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"%d","body":{"stringValue":"newest-prune-probe"}}]}]}]}`, at),
-			"metrics": fmt.Sprintf(`{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"newest_prune_probe","gauge":{"dataPoints":[{"timeUnixNano":"%d","asDouble":1}]}}]}]}]}`, at),
+			"logs":    `{"resourceLogs":[{"scopeLogs":[{"logRecords":[` + strings.Join(logs, ",") + `]}]}]}`,
+			"metrics": `{"resourceMetrics":[{"scopeMetrics":[{"metrics":[` + strings.Join(metrics, ",") + `]}]}]}`,
 		} {
 			deadline := time.Now().Add(45 * time.Second)
 			for {
@@ -129,6 +139,15 @@ func testPhysicalPruningDirectOTLP(t *testing.T, requireLowWater bool) {
 	var newest int
 	if err := db.WithContext(context.Background()).SQL().QueryRow("SELECT count(*) FROM spans WHERE name='newest'").Scan(&newest); err != nil || newest == 0 {
 		t.Fatalf("newest accepted spans lost: count=%d err=%v", newest, err)
+	}
+	for query, minimum := range map[string]int{
+		"SELECT count(*) FROM logs WHERE body='newest-prune-probe'":                              512,
+		"SELECT count(DISTINCT name) FROM metrics WHERE starts_with(name,'newest_prune_probe_')": 1024,
+	} {
+		var count int
+		if err := db.SQL().QueryRow(query).Scan(&count); err != nil || count < minimum {
+			t.Fatalf("%s returned %d, want at least %d: %v", query, count, minimum, err)
+		}
 	}
 	t.Logf("direct accepted=%d max_ack_latency=%s physical_bytes=%d cap=%d", accepted, maxLatency, db.FileSize(), cap)
 }
