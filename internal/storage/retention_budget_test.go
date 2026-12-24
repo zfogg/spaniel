@@ -228,16 +228,26 @@ func TestRetentionAutomaticCheckpointReadinessExpiresWithLargeNewWAL(t *testing.
 		t.Fatal(err)
 	}
 	d.retentionCheckpointReady.Store(true)
-	for i := range 12 {
-		if err := d.AppendLog(&Log{Body: fmt.Sprint(i) + strings.Repeat("x", 1<<20), Attributes: `{}`, SessionID: "active"}); err != nil {
+	// Grow the WAL past the production threshold in bounded batches. Deriving
+	// the limit from the threshold keeps this fixture valid when it changes.
+	const batchSize = 8
+	const bodyBytes = 1 << 20
+	body := strings.Repeat("x", bodyBytes)
+	count := 0
+	maxLogs := int(ManagedWALCheckpointBytes/bodyBytes)*2 + batchSize
+	for d.WALSize() < ManagedWALCheckpointBytes && count < maxLogs {
+		for range batchSize {
+			if err := d.AppendLog(&Log{Body: fmt.Sprint(count) + body, Attributes: `{}`, SessionID: "active"}); err != nil {
+				t.Fatal(err)
+			}
+			count++
+		}
+		if err := d.FlushBatch(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := d.FlushBatch(); err != nil {
-		t.Fatal(err)
-	}
-	if d.WALSize() < ManagedWALCheckpointBytes {
-		t.Fatal("fixture did not accumulate new WAL")
+	if wal := d.WALSize(); wal < ManagedWALCheckpointBytes {
+		t.Fatalf("fixture WAL = %d bytes after %d logs; need at least %d", wal, count, ManagedWALCheckpointBytes)
 	}
 	res, err := d.Prune(RetentionConfig{MaxDBSizeBytes: 1, MaxDuration: 6 * time.Second}, "active")
 	if err != nil {
@@ -246,11 +256,11 @@ func TestRetentionAutomaticCheckpointReadinessExpiresWithLargeNewWAL(t *testing.
 	if res.DeletedBySize != 0 || !d.retentionCheckpointReady.Load() {
 		t.Fatal("stale checkpoint readiness allowed eviction in a large-WAL pause")
 	}
-	var count int
-	if err := d.SQL().QueryRow("SELECT count(*) FROM logs").Scan(&count); err != nil {
+	var got int
+	if err := d.SQL().QueryRow("SELECT count(*) FROM logs").Scan(&got); err != nil {
 		t.Fatal(err)
 	}
-	if count != 12 {
-		t.Fatalf("checkpoint phase deleted logs: %d", count)
+	if got != count {
+		t.Fatalf("checkpoint phase retained %d logs, want %d", got, count)
 	}
 }
