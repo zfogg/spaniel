@@ -1,5 +1,6 @@
 services:
   spaniel:
+    stop_grace_period: 2m
     labels:
       wud.trigger.docker.local.enabled: "true"
     image: ghcr.io/zfogg/spaniel:latest
