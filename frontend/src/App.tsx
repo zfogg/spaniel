@@ -5,28 +5,10 @@ import { BrowserRouter, Routes, Route, NavLink, Link, Navigate } from 'react-rou
 import { useTheme } from 'next-themes'
 import { useQuery } from '@tanstack/react-query'
 import { Moon, Sun, Search } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import { CommandPalette } from '@/components/CommandPalette'
 import { SEARCH_PALETTE_EVENT } from '@/lib/shortcuts'
-import TraceList from './pages/TraceList'
-import Spans from './pages/Spans'
-import TraceDetail from './pages/TraceDetail'
-import LogViewer from './pages/LogViewer'
-import Sessions from './pages/Sessions'
-import ServiceMap from './pages/ServiceMap'
-import LintPage from './pages/LintPage'
-import DiffPage from './pages/DiffPage'
-import Metrics from './pages/Metrics'
-import Coverage from './pages/Coverage'
-import Settings from './pages/Settings'
-import Dashboards, { DashboardEditor } from './pages/Dashboards'
-import Alerts from './pages/Alerts'
-import Notifications from './pages/Notifications'
 import NavigationGroups from './components/NavigationGroups'
-import DatabaseSchema from './pages/DatabaseSchema'
-import OpenAPI from './pages/OpenAPI'
-import OpenAPIJSON from './pages/OpenAPIJSON'
 import BottomBar from './components/BottomBar'
 import IssueToast from './components/IssueToast'
 import AlertToast from './components/AlertToast'
@@ -37,6 +19,30 @@ import { NuqsAdapter } from 'nuqs/adapters/react-router/v7'
 import { useGlobalShortcuts } from './lib/shortcuts'
 import { qk, useLiveInvalidation } from './lib/query'
 import { api } from './lib/api'
+
+const TraceList = lazy(() => import('./pages/TraceList'))
+const Spans = lazy(() => import('./pages/Spans'))
+const TraceDetail = lazy(() => import('./pages/TraceDetail'))
+const LogViewer = lazy(() => import('./pages/LogViewer'))
+const Sessions = lazy(() => import('./pages/Sessions'))
+const ServiceMap = lazy(() => import('./pages/ServiceMap'))
+const LintPage = lazy(() => import('./pages/LintPage'))
+const DiffPage = lazy(() => import('./pages/DiffPage'))
+const Metrics = lazy(() => import('./pages/Metrics'))
+const Coverage = lazy(() => import('./pages/Coverage'))
+const Settings = lazy(() => import('./pages/Settings'))
+const Alerts = lazy(() => import('./pages/Alerts'))
+const Notifications = lazy(() => import('./pages/Notifications'))
+const DatabaseSchema = lazy(() => import('./pages/DatabaseSchema'))
+const OpenAPI = lazy(() => import('./pages/OpenAPI'))
+const OpenAPIJSON = lazy(() => import('./pages/OpenAPIJSON'))
+const Dashboards = lazy(() => import('./pages/Dashboards'))
+const DashboardEditor = lazy(() =>
+  import('./pages/Dashboards').then((module) => ({ default: module.DashboardEditor })),
+)
+const CommandPalette = lazy(() =>
+  import('./components/CommandPalette').then((module) => ({ default: module.CommandPalette })),
+)
 
 // ── Spaniel logo SVG ──────────────────────────────────────────────────────────
 
@@ -301,37 +307,49 @@ function AppShell() {
       <StorageFullBanner />
       <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <RouteErrorBoundary>
-          <Routes>
-            <Route path="/" element={<TraceList />} />
-            <Route path="/traces" element={<TraceList />} />
-            <Route path="/spans" element={<Spans />} />
-            <Route path="/traces/:traceId" element={<TraceDetail />} />
-            <Route path="/logs" element={<LogViewer />} />
-            <Route path="/metrics" element={<Metrics />} />
-            <Route path="/dashboards" element={<Dashboards />} />
-            <Route path="/dashboards/new" element={<DashboardEditor />} />
-            <Route path="/dashboards/:dashboardId" element={<DashboardEditor />} />
-            <Route path="/alerts" element={<Alerts />} />
-            <Route path="/notifications" element={<Notifications />} />
-            <Route path="/docs/database" element={<DatabaseSchema />} />
-            <Route path="/openapi-docs" element={<OpenAPI />} />
-            <Route path="/docs/openapi-spec" element={<OpenAPIJSON />} />
-            <Route path="/coverage" element={<Coverage />} />
-            <Route path="/settings" element={<Navigate to="/settings/general" replace />} />
-            <Route path="/settings/:section" element={<Settings />} />
-            <Route path="/services" element={<ServiceMap />} />
-            <Route path="/lint" element={<LintPage />} />
-            <Route path="/sessions" element={<Sessions />} />
-            <Route path="/diff" element={<DiffPage />} />
-            <Route path="*" element={<NotFound />} />
-          </Routes>
+          <Suspense
+            fallback={
+              <div role="status" className="p-6">
+                Loading…
+              </div>
+            }
+          >
+            <Routes>
+              <Route path="/" element={<TraceList />} />
+              <Route path="/traces" element={<TraceList />} />
+              <Route path="/spans" element={<Spans />} />
+              <Route path="/traces/:traceId" element={<TraceDetail />} />
+              <Route path="/logs" element={<LogViewer />} />
+              <Route path="/metrics" element={<Metrics />} />
+              <Route path="/dashboards" element={<Dashboards />} />
+              <Route path="/dashboards/new" element={<DashboardEditor />} />
+              <Route path="/dashboards/:dashboardId" element={<DashboardEditor />} />
+              <Route path="/alerts" element={<Alerts />} />
+              <Route path="/notifications" element={<Notifications />} />
+              <Route path="/docs/database" element={<DatabaseSchema />} />
+              <Route path="/openapi-docs" element={<OpenAPI />} />
+              <Route path="/docs/openapi-spec" element={<OpenAPIJSON />} />
+              <Route path="/coverage" element={<Coverage />} />
+              <Route path="/settings" element={<Navigate to="/settings/general" replace />} />
+              <Route path="/settings/:section" element={<Settings />} />
+              <Route path="/services" element={<ServiceMap />} />
+              <Route path="/lint" element={<LintPage />} />
+              <Route path="/sessions" element={<Sessions />} />
+              <Route path="/diff" element={<DiffPage />} />
+              <Route path="*" element={<NotFound />} />
+            </Routes>
+          </Suspense>
         </RouteErrorBoundary>
       </main>
       <BottomBar />
       <IssueToast />
       <AlertToast />
       <Toaster position="top-right" offset={72} visibleToasts={3} style={{ zIndex: 40 }} />
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette open onClose={() => setPaletteOpen(false)} />
+        </Suspense>
+      )}
     </div>
   )
 }

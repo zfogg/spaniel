@@ -14,6 +14,28 @@ export default defineConfig({
       '@': path.resolve(__dirname, './src'),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (
+            /node_modules[\\/](?:\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/])?react-router(?:-dom)?[\\/]/.test(
+              id,
+            )
+          ) {
+            return 'router'
+          }
+          if (
+            /node_modules[\\/](?:\.pnpm[\\/][^\\/]+[\\/]node_modules[\\/])?(?:@opentelemetry|@zfogg[\\/]gotel)[\\/]/.test(
+              id,
+            )
+          ) {
+            return 'telemetry'
+          }
+        },
+      },
+    },
+  },
   test: {
     // Keep jsdom workers from exhausting local CPU and memory and timing out.
     maxWorkers: 4,
