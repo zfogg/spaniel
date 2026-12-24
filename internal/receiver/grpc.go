@@ -153,6 +153,7 @@ type traceServer struct {
 }
 
 func (s *traceServer) Export(ctx context.Context, req ptraceotlp.ExportRequest) (ptraceotlp.ExportResponse, error) {
+	started := time.Now()
 	self := authorizedSelfTelemetry(ctx, s.pipeline)
 	if s.pipeline.ExternalIntakeStopped() && !self {
 		return ptraceotlp.NewExportResponse(), ingestGRPCError(ingestion.ErrIngestClosed)
@@ -162,7 +163,14 @@ func (s *traceServer) Export(ctx context.Context, req ptraceotlp.ExportRequest) 
 	}
 	if err := s.pipeline.IngestTraces(ctx, req.Traces()); err != nil {
 		telemetry.Catalog().RecordIngestRejected(ctx, "traces", "ingest_error")
-		logOTLPIngestFailure(ctx, "traces", err)
+		groups := req.Traces().ResourceSpans()
+		host := ""
+		if groups.Len() > 0 {
+			if v, ok := groups.At(0).Resource().Attributes().Get("host.name"); ok {
+				host = v.Str()
+			}
+		}
+		logOTLPIngestFailure(ctx, "traces", err, started, host)
 		return ptraceotlp.NewExportResponse(), ingestGRPCError(err)
 	}
 	logOTLPIngest(ctx, "traces", req.Traces().SpanCount())
@@ -175,6 +183,7 @@ type logServer struct {
 }
 
 func (s *logServer) Export(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	started := time.Now()
 	self := authorizedSelfTelemetry(ctx, s.pipeline)
 	if s.pipeline.ExternalIntakeStopped() && !self {
 		return plogotlp.NewExportResponse(), ingestGRPCError(ingestion.ErrIngestClosed)
@@ -184,7 +193,14 @@ func (s *logServer) Export(ctx context.Context, req plogotlp.ExportRequest) (plo
 	}
 	if err := s.pipeline.IngestLogs(ctx, req.Logs()); err != nil {
 		telemetry.Catalog().RecordIngestRejected(ctx, "logs", "ingest_error")
-		logOTLPIngestFailure(ctx, "logs", err)
+		groups := req.Logs().ResourceLogs()
+		host := ""
+		if groups.Len() > 0 {
+			if v, ok := groups.At(0).Resource().Attributes().Get("host.name"); ok {
+				host = v.Str()
+			}
+		}
+		logOTLPIngestFailure(ctx, "logs", err, started, host)
 		return plogotlp.NewExportResponse(), ingestGRPCError(err)
 	}
 	logOTLPIngest(ctx, "logs", req.Logs().LogRecordCount())
@@ -197,6 +213,7 @@ type metricServer struct {
 }
 
 func (s *metricServer) Export(ctx context.Context, req pmetricotlp.ExportRequest) (pmetricotlp.ExportResponse, error) {
+	started := time.Now()
 	self := authorizedSelfTelemetry(ctx, s.pipeline)
 	if s.pipeline.ExternalIntakeStopped() && !self {
 		return pmetricotlp.NewExportResponse(), ingestGRPCError(ingestion.ErrIngestClosed)
@@ -206,7 +223,14 @@ func (s *metricServer) Export(ctx context.Context, req pmetricotlp.ExportRequest
 	}
 	if err := s.pipeline.IngestMetrics(ctx, req.Metrics()); err != nil {
 		telemetry.Catalog().RecordIngestRejected(ctx, "metrics", "ingest_error")
-		logOTLPIngestFailure(ctx, "metrics", err)
+		groups := req.Metrics().ResourceMetrics()
+		host := ""
+		if groups.Len() > 0 {
+			if v, ok := groups.At(0).Resource().Attributes().Get("host.name"); ok {
+				host = v.Str()
+			}
+		}
+		logOTLPIngestFailure(ctx, "metrics", err, started, host)
 		return pmetricotlp.NewExportResponse(), ingestGRPCError(err)
 	}
 	logOTLPIngest(ctx, "metrics", req.Metrics().DataPointCount())
@@ -223,9 +247,13 @@ func logOTLPIngest(ctx context.Context, signal string, count int) {
 	slog.InfoContext(ctx, "OTLP telemetry ingested", "spaniel.log.source", "receiver", "otel.signal", signal, "otel.record_count", count)
 }
 
-func logOTLPIngestFailure(ctx context.Context, signal string, err error) {
+func logOTLPIngestFailure(ctx context.Context, signal string, err error, started time.Time, host string) {
 	if isSelfTelemetryContext(ctx) {
 		return
 	}
-	slog.ErrorContext(ctx, "OTLP telemetry ingest failed", "spaniel.log.source", "receiver", "otel.signal", signal, "error", err)
+	var budget time.Duration
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = deadline.Sub(started)
+	}
+	slog.ErrorContext(ctx, "OTLP telemetry ingest failed", "host.name", host, "elapsed", time.Since(started), "rpc_budget", budget, "spaniel.log.source", "receiver", "otel.signal", signal, "error", err)
 }

@@ -439,3 +439,17 @@ func TestPipelineCloseCancelsCardinalityAndDrainsWrites(t *testing.T) {
 		t.Fatalf("accepted write: err=%v flushed=%v", err, flushed.Load())
 	}
 }
+
+func TestSharedBatchDiagnosticWaitsAcrossSwap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		if !waitForDiagnosticSlot(t.Context(), func() bool { return time.Since(start) >= 95*time.Second }) {
+			t.Fatal("lost diagnostic")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(time.Second, cancel)
+		if waitForDiagnosticSlot(ctx, func() bool { return false }) {
+			t.Fatal("admitted on shutdown")
+		}
+	})
+}

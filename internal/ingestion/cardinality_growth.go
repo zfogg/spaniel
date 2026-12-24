@@ -70,6 +70,22 @@ func (q *cardinalityQueue) stop() {
 	q.mu.Unlock()
 }
 
+// Spend the query budget only while the database is serving. The one
+// diagnostic worker waits without opening a connection during a rewrite.
+func waitForDiagnosticSlot(ctx context.Context, begin func() bool) bool {
+	for ctx.Err() == nil {
+		if begin() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return false
+}
+
 type metricEvaluationSlot struct {
 	key uint64
 	at  int64
@@ -111,10 +127,14 @@ func (p *Pipeline) scheduleMetricCardinality(ctx context.Context, session, servi
 	epoch := p.store.MetricCatalogEpoch()
 	p.afterPersist(ctx, func() {
 		p.cardinality.submit(func(worker context.Context) {
+			if !waitForDiagnosticSlot(worker, p.store.TryBeginIngestion) {
+				return
+			}
+			defer p.store.EndIngestion()
 			if p.store.MetricCatalogEpoch() != epoch {
 				return
 			}
-			diagnostic, cancel := context.WithTimeout(worker, 5*time.Second)
+			diagnostic, cancel := context.WithTimeout(worker, 30*time.Second)
 			defer cancel()
 			p.evaluateMetricCardinality(diagnostic, session, service, name, now)
 		})

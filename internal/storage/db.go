@@ -100,7 +100,9 @@ func (d *DB) namedGORM(name string) *gorm.DB {
 const (
 	// ManagedWALCheckpointBytes bounds WAL accumulated before a guarded
 	// checkpoint and the freshness of a size-maintenance checkpoint phase.
-	ManagedWALCheckpointBytes = int64(8 << 20)
+	// Amortize rewrites of partly filled row groups and indexes on flash.
+	// WAL remains durable and counts toward the storage cap.
+	ManagedWALCheckpointBytes = int64(64 << 20)
 	duckDBWorkerThreads       = 4
 	duckDBMemoryLimit         = "2GB"
 	duckDBGORMConnections     = 16
