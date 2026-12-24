@@ -437,6 +437,8 @@ func (b *ingestBatcher) Close(ctx context.Context) error {
 }
 
 func (p *Pipeline) Close(ctx context.Context) error {
+	// Stop optional reads before draining writes, including their post-flush callbacks.
+	p.cardinality.stop()
 	var batchErr error
 	if p.selfBatches != nil {
 		batchErr = p.selfBatches.Close(ctx)
@@ -482,7 +484,7 @@ func (p *Pipeline) Close(ctx context.Context) error {
 		p.detectors.close()
 		p.lintWorkers.Wait()
 		p.poolMetrics.close()
-		p.cardinality.close()
+		p.cardinality.workers.Wait()
 		close(done)
 	}()
 	select {

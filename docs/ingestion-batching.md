@@ -37,7 +37,8 @@ Metric ingestion registers fresh identities in chunks of up to 256 points
 before appending them. After a successful flush, a single background worker
 evaluates cardinality history. Its 4,096 queued diagnostics carry stream
 identities only. Overflow skips a diagnostic until a later evaluation and
-does not discard metric points.
+does not discard metric points. Shutdown cancels the active cardinality
+query and skips pending diagnostics while draining accepted telemetry writes.
 
 Admission overflow returns retryable HTTP 503 or gRPC RESOURCE_EXHAUSTED.
 Shutdown rejection returns HTTP 503 or gRPC UNAVAILABLE. HTTP responses supply

@@ -289,13 +289,14 @@ func TestSharedBatchWaitsForSwap(t *testing.T) {
 func TestSharedBatchSlowCardinalityDoesNotDelayAck(t *testing.T) {
 	var q cardinalityQueue
 	unblock := make(chan struct{})
-	defer q.close()
+	defer q.workers.Wait()
+	defer q.stop()
 	defer close(unblock)
 	started := make(chan struct{})
 	b := newIngestBatcher(func(context.Context, bool) error { return nil }, func() {})
 	b.window = 0
 	w, err := b.enqueue(t.Context(), 1, 1, func(ctx context.Context) error {
-		effects(ctx).after = append(effects(ctx).after, func() { q.submit(func() { close(started); <-unblock }) })
+		effects(ctx).after = append(effects(ctx).after, func() { q.submit(func(context.Context) { close(started); <-unblock }) })
 		return nil
 	})
 	if err != nil {
@@ -386,5 +387,55 @@ func TestSharedBatchCancelSelectedWork(t *testing.T) {
 	close(release)
 	if err := awaitBatch(t, b, first); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPipelineCloseCancelsCardinalityAndDrainsWrites(t *testing.T) {
+	var flushed atomic.Bool
+	p := &Pipeline{batches: newIngestBatcher(func(context.Context, bool) error {
+		flushed.Store(true)
+		return nil
+	}, func() {})}
+	p.batches.window = time.Hour
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	unblock := make(chan struct{})
+	defer close(unblock)
+	p.cardinality.submit(func(ctx context.Context) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			close(canceled)
+		case <-unblock:
+		}
+	})
+	<-started
+	var ran atomic.Int32
+	job := func(context.Context) { ran.Add(1) }
+	for range 4096 {
+		p.cardinality.submit(job)
+	}
+	w, err := p.batches.enqueue(t.Context(), 1, 1, func(ctx context.Context) error {
+		effects(ctx).after = append(effects(ctx).after, func() { p.cardinality.submit(job) })
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := p.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("active cardinality query was not canceled")
+	}
+	if n := ran.Load(); n != 0 {
+		t.Fatalf("ran %d pending diagnostics", n)
+	}
+	if err := awaitBatch(t, p.batches, w); err != nil || !flushed.Load() {
+		t.Fatalf("accepted write: err=%v flushed=%v", err, flushed.Load())
 	}
 }

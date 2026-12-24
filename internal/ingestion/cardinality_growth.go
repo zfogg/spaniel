@@ -24,24 +24,30 @@ const metricSeriesLimit = storage.MetricSeriesLimit
 // retain the exporting request, its pdata or its cancellation deadline.
 type cardinalityQueue struct {
 	mu      sync.Mutex
-	jobs    chan func()
+	jobs    chan func(context.Context)
+	cancel  context.CancelFunc
 	closed  bool
 	workers sync.WaitGroup
 }
 
-func (q *cardinalityQueue) submit(job func()) {
+func (q *cardinalityQueue) submit(job func(context.Context)) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
 		return
 	}
 	if q.jobs == nil {
-		q.jobs = make(chan func(), 4096)
+		jobs := make(chan func(context.Context), 4096)
+		ctx, cancel := context.WithCancel(context.Background())
+		q.jobs, q.cancel = jobs, cancel
 		q.workers.Add(1)
 		goroutine.Go(func() {
 			defer q.workers.Done()
-			for run := range q.jobs {
-				run()
+			for run := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				run(ctx)
 			}
 		}, "subsystem", "metric-cardinality")
 	}
@@ -53,14 +59,15 @@ func (q *cardinalityQueue) submit(job func()) {
 	}
 }
 
-func (q *cardinalityQueue) close() {
+func (q *cardinalityQueue) stop() {
 	q.mu.Lock()
 	if !q.closed && q.jobs != nil {
+		q.cancel()
 		close(q.jobs)
+		q.jobs = nil
 	}
 	q.closed = true
 	q.mu.Unlock()
-	q.workers.Wait()
 }
 
 type metricEvaluationSlot struct {
@@ -103,11 +110,11 @@ func (p *Pipeline) scheduleMetricCardinality(ctx context.Context, session, servi
 	p.metricEvaluationMu.Unlock()
 	epoch := p.store.MetricCatalogEpoch()
 	p.afterPersist(ctx, func() {
-		p.cardinality.submit(func() {
+		p.cardinality.submit(func(worker context.Context) {
 			if p.store.MetricCatalogEpoch() != epoch {
 				return
 			}
-			diagnostic, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			diagnostic, cancel := context.WithTimeout(worker, 5*time.Second)
 			defer cancel()
 			p.evaluateMetricCardinality(diagnostic, session, service, name, now)
 		})
