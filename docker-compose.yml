@@ -2,7 +2,7 @@ services:
   spaniel:
     stop_grace_period: 2m
     labels:
-      wud.trigger.docker.local.enabled: "true"
+      wud.trigger.docker.automated.enabled: "true"
     image: ghcr.io/zfogg/spaniel:latest
     command: ["--db-path", "/data/spaniel.duckdb", "--no-browser", "--mcp-allow-writes", "--dashboards-dir", "/etc/spaniel/dashboards"]
     container_name: spaniel
