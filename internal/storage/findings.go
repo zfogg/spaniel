@@ -48,7 +48,14 @@ func (d *DB) InsertLintWarnings(warnings []*LintWarning) error {
 	if len(warnings) == 0 {
 		return nil
 	}
-	if err := d.namedQuery("InsertLintWarnings").LintWarning.Create(warnings...); err != nil {
+	if d.batcher != nil {
+		if err := d.batcher.AppendLintWarnings(warnings); err != nil {
+			return err
+		}
+		if err := d.batcher.FlushTable("lint_warnings"); err != nil {
+			return err
+		}
+	} else if err := d.namedQuery("InsertLintWarnings").LintWarning.Create(warnings...); err != nil {
 		return err
 	}
 	d.changed("lint", "lint", "trace")
@@ -83,7 +90,14 @@ func (d *DB) InsertMissingTraceLints(traceID, ruleID string, warnings []*LintWar
 	if len(missing) == 0 {
 		return 0, nil
 	}
-	if err = d.namedQuery("TraceLintInsertMissing").LintWarning.Create(missing...); err != nil {
+	if d.batcher != nil {
+		if err = d.batcher.AppendLintWarnings(missing); err != nil {
+			return 0, err
+		}
+		if err = d.batcher.FlushTable("lint_warnings"); err != nil {
+			return 0, err
+		}
+	} else if err = d.namedQuery("TraceLintInsertMissing").LintWarning.Create(missing...); err != nil {
 		return 0, err
 	}
 	d.changed("lint", "lint", "trace")

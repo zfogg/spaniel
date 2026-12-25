@@ -36,7 +36,7 @@ const (
 var errBatcherClosed = errors.New("storage: batcher is closed")
 
 // batchTables is the set of tables the Batcher manages, in a fixed order.
-var batchTables = []string{"spans", "span_events", "span_links", "logs", "metrics"}
+var batchTables = []string{"spans", "span_events", "span_links", "logs", "metrics", "lint_warnings", "notification_records"}
 
 // tableAppender pairs a DuckDB appender with the connection it is pinned to and
 // the number of rows buffered since the last flush. An appender is not safe for
@@ -290,6 +290,17 @@ func (b *Batcher) Flush() error {
 	return b.flush(true)
 }
 
+// FlushTable flushes a single table's appender so its buffered rows become
+// visible to readers without disturbing other tables' appenders.
+func (b *Batcher) FlushTable(table string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	return b.flushTableLocked(b.apps[table])
+}
+
 func (b *Batcher) flush(acknowledge bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -508,6 +519,38 @@ func (b *Batcher) AppendMetric(m *Metric) error {
 		m.Attributes, m.Resource, m.SeriesAttributes, m.SeriesKey, m.ScopeName, m.ScopeVersion, m.ScopeSchemaURL, m.ScopeAttributes,
 		m.Exemplars, m.ServiceName, m.SessionID,
 	)
+}
+
+// AppendLintWarnings buffers lint warnings for batched columnar insertion.
+func (b *Batcher) AppendLintWarnings(warnings []*LintWarning) error {
+	for _, w := range warnings {
+		if err := b.append("lint_warnings",
+			w.SpanID, w.TraceID, w.SessionID, w.RuleID, w.Message, w.Severity, w.CreatedAt,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// AppendNotificationRecords buffers notification records for batched columnar insertion.
+func (b *Batcher) AppendNotificationRecords(records []*NotificationRecord) error {
+	for _, r := range records {
+		if err := b.append("notification_records",
+			r.ID, r.Source, r.SourceID, r.Severity, r.Title, r.Body, r.Link, r.DedupeKey, r.CreatedAt,
+			nullableInt64(r.ReadAt), nullableInt64(r.AcknowledgedAt),
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func nullableInt64(v *int64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
 }
 
 func nullableBool(v *bool) any {

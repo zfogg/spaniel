@@ -94,7 +94,7 @@ func (p *Pipeline) IsSelfTelemetryToken(token string) bool {
 
 const (
 	maxConcurrentLinters   = 2
-	lintBatchSize          = 64
+	lintBatchSize          = 512
 	maxConcurrentDetectors = 2
 )
 

@@ -10,7 +10,7 @@ import (
 type detectorKey struct{ traceID, sessionID string }
 
 const maxPendingDetectors = 1024
-const detectorReadBatchSize = 16
+const detectorReadBatchSize = 64
 
 // detectorQueue retains only trace/session keys while the bounded workers are busy.
 // Coalescing pending IDs avoids retaining span payloads or spawning a blocked

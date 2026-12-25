@@ -76,6 +76,12 @@ func (d *DB) recordLintNotifications(warnings []*LintWarning) error {
 	if len(items) == 0 {
 		return nil
 	}
+	if d.batcher != nil {
+		if err := d.batcher.AppendNotificationRecords(items); err != nil {
+			return err
+		}
+		return d.batcher.FlushTable("notification_records")
+	}
 	return d.namedQuery("RecordLintNotifications").NotificationRecord.Create(items...)
 }
 
