@@ -59,6 +59,8 @@ func TestIngestLintBurstCPUBudget(t *testing.T) {
 			root.SetSpanID(rootID)
 			root.SetName("zdirstat.sqlite.read.open")
 			root.SetKind(ptrace.SpanKindServer)
+			root.Attributes().PutStr("operation.outcome", "success")
+			root.Attributes().PutStr("zdirstat.mode", "daemon")
 			root.SetStartTimestamp(pcommon.Timestamp(now))
 			root.SetEndTimestamp(pcommon.Timestamp(now + 1_000_000))
 

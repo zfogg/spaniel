@@ -31,6 +31,9 @@ func isDBSpan(s *storage.Span) bool {
 // extractAttrFloat64 parses a numeric attribute from the span attributes JSON.
 // Returns 0 if the key is absent or not numeric.
 func extractAttrFloat64(attrsJSON, key string) float64 {
+	if !strings.Contains(attrsJSON, `"`+key+`"`) {
+		return 0
+	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(attrsJSON), &m); err != nil {
 		return 0
@@ -46,6 +49,9 @@ func extractAttrFloat64(attrsJSON, key string) float64 {
 
 // extractAttrBool parses a boolean attribute. Returns (value, found).
 func extractAttrBool(attrsJSON, key string) (bool, bool) {
+	if !strings.Contains(attrsJSON, `"`+key+`"`) {
+		return false, false
+	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(attrsJSON), &m); err != nil {
 		return false, false
@@ -180,6 +186,9 @@ func areSerial(spans []*storage.Span) bool {
 }
 
 func extractAttrString(attrsJSON, key string) string {
+	if !strings.Contains(attrsJSON, `"`+key+`"`) {
+		return ""
+	}
 	var m map[string]any
 	if json.Unmarshal([]byte(attrsJSON), &m) != nil {
 		return ""

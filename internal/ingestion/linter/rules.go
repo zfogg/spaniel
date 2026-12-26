@@ -223,6 +223,19 @@ var rules = []LintRule{
 }
 
 func firstAttr(attrs string, keys ...string) string {
+	if len(attrs) < 2 {
+		return ""
+	}
+	found := false
+	for _, key := range keys {
+		if strings.Contains(attrs, `"`+key+`"`) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ""
+	}
 	var values map[string]any
 	if json.Unmarshal([]byte(attrs), &values) != nil {
 		return ""
@@ -326,18 +339,5 @@ func hasAttr(attrsJSON string, key string) bool {
 		return false
 	}
 	// simple substring check is sufficient for attribute key presence
-	return contains(attrsJSON, `"`+key+`"`)
-}
-
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && (s == sub || len(s) > 0 && findSubstr(s, sub))
-}
-
-func findSubstr(s, sub string) bool {
-	for i := 0; i <= len(s)-len(sub); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(attrsJSON, `"`+key+`"`)
 }

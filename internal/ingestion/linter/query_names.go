@@ -25,6 +25,9 @@ func PersistStorageQueryNameLints(traceID string, store *storage.DB, spans []*st
 }
 
 func extractAttrString(attrsJSON, key string) string {
+	if !strings.Contains(attrsJSON, `"`+key+`"`) {
+		return ""
+	}
 	var attrs map[string]any
 	if err := json.Unmarshal([]byte(attrsJSON), &attrs); err != nil {
 		return ""
@@ -34,6 +37,9 @@ func extractAttrString(attrsJSON, key string) string {
 }
 
 func extractAttrBool(attrsJSON, key string) (bool, bool) {
+	if !strings.Contains(attrsJSON, `"`+key+`"`) {
+		return false, false
+	}
 	var attrs map[string]any
 	if err := json.Unmarshal([]byte(attrsJSON), &attrs); err != nil {
 		return false, false
