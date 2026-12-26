@@ -230,6 +230,7 @@ func migrations() []*gormigrate.Migration {
 		{ID: "0044_dashboard_panel_samples", Migrate: func(tx *gorm.DB) error { return execMigrationFile(tx, "0044_dashboard_panel_samples.sql") }},
 		{ID: "0045_log_resource", Migrate: func(tx *gorm.DB) error { return execMigrationFile(tx, "0045_log_resource.sql") }},
 		{ID: "0046_notification_dedupe_index", Migrate: func(tx *gorm.DB) error { return execMigrationFile(tx, "0046_notification_dedupe_index.sql") }},
+		{ID: "0047_lint_warnings_trace_index", Migrate: func(tx *gorm.DB) error { return execMigrationFile(tx, "0047_lint_warnings_trace_index.sql") }},
 	}
 }
 
@@ -356,7 +357,10 @@ func (d *DB) migrate() error {
 		if err := execMigrationFile(tx, "0045_log_resource.sql"); err != nil {
 			return err
 		}
-		return execMigrationFile(tx, "0046_notification_dedupe_index.sql")
+		if err := execMigrationFile(tx, "0046_notification_dedupe_index.sql"); err != nil {
+			return err
+		}
+		return execMigrationFile(tx, "0047_lint_warnings_trace_index.sql")
 	})
 	if err := m.Migrate(); err != nil {
 		return err

@@ -27,17 +27,39 @@ func (d *DB) RecordNotification(n *NotificationRecord) error {
 		n.CreatedAt = time.Now().UnixNano()
 	}
 	if n.DedupeKey != "" {
-		existing, err := d.query.NotificationRecord.Where(d.query.NotificationRecord.DedupeKey.Eq(n.DedupeKey)).Order(d.query.NotificationRecord.CreatedAt.Desc()).First()
-		if err == nil {
-			// Findings have stable identities. Late spans may update their
-			// evidence for hours; they must not recreate an acknowledged inbox
-			// item every minute. Alert lifecycle deliveries retain their cooldown.
-			if n.Source == "issue" || n.Source == "lint" || n.CreatedAt-existing.CreatedAt < int64(time.Minute) {
+		if n.Source == "issue" || n.Source == "lint" {
+			if d.batcher != nil && d.batcher.HasPendingNotification(n.DedupeKey) {
 				return nil
 			}
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			// Findings have stable identities; existence alone prevents duplicate inbox items.
+			count, err := d.query.NotificationRecord.Where(d.query.NotificationRecord.DedupeKey.Eq(n.DedupeKey)).Limit(1).Count()
+			if err != nil {
+				return err
+			}
+			if count > 0 {
+				return nil
+			}
+		} else {
+			if d.batcher != nil {
+				if err := d.batcher.FlushTableIfPending("notification_records"); err != nil {
+					return err
+				}
+			}
+			existing, err := d.query.NotificationRecord.Where(d.query.NotificationRecord.DedupeKey.Eq(n.DedupeKey)).Order(d.query.NotificationRecord.CreatedAt.Desc()).First()
+			if err == nil {
+				if n.CreatedAt-existing.CreatedAt < int64(time.Minute) {
+					return nil
+				}
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+		}
+	}
+	if d.batcher != nil {
+		if err := d.batcher.AppendNotificationRecords([]*NotificationRecord{n}); err != nil {
 			return err
 		}
+		return d.batcher.FlushTable("notification_records")
 	}
 	return d.namedQuery("RecordNotification").NotificationRecord.Create(n)
 }
@@ -47,18 +69,27 @@ func (d *DB) RecordNotification(n *NotificationRecord) error {
 func (d *DB) recordLintNotifications(warnings []*LintWarning) error {
 	d.notificationMu.Lock()
 	defer d.notificationMu.Unlock()
+	seen := make(map[string]struct{}, len(warnings))
 	keys := make([]string, 0, len(warnings))
+	queryKeys := make([]string, 0, len(warnings))
 	for _, warning := range warnings {
-		keys = append(keys, "lint:"+warning.RuleID+":"+warning.SpanID)
+		key := "lint:" + warning.RuleID + ":" + warning.SpanID
+		keys = append(keys, key)
+		if d.batcher != nil && d.batcher.HasPendingNotification(key) {
+			seen[key] = struct{}{}
+		} else {
+			queryKeys = append(queryKeys, key)
+		}
 	}
-	q := d.namedQuery("LintNotificationExisting")
-	existing, err := q.NotificationRecord.Where(q.NotificationRecord.DedupeKey.In(keys...)).Find()
-	if err != nil {
-		return err
-	}
-	seen := make(map[string]struct{}, len(existing))
-	for _, item := range existing {
-		seen[item.DedupeKey] = struct{}{}
+	if len(queryKeys) > 0 {
+		q := d.namedQuery("LintNotificationExisting")
+		existing, err := q.NotificationRecord.Where(q.NotificationRecord.DedupeKey.In(queryKeys...)).Find()
+		if err != nil {
+			return err
+		}
+		for _, item := range existing {
+			seen[item.DedupeKey] = struct{}{}
+		}
 	}
 	items := make([]*NotificationRecord, 0, len(warnings))
 	for i, warning := range warnings {
@@ -77,10 +108,7 @@ func (d *DB) recordLintNotifications(warnings []*LintWarning) error {
 		return nil
 	}
 	if d.batcher != nil {
-		if err := d.batcher.AppendNotificationRecords(items); err != nil {
-			return err
-		}
-		return d.batcher.FlushTable("notification_records")
+		return d.batcher.AppendNotificationRecords(items)
 	}
 	return d.namedQuery("RecordLintNotifications").NotificationRecord.Create(items...)
 }
@@ -91,6 +119,11 @@ func (d *DB) ListNotifications(source string, page, limit int) ([]*NotificationR
 
 // ListNotificationsFiltered applies inbox predicates before paging.
 func (d *DB) ListNotificationsFiltered(f NotificationFilter, page, limit int) ([]*NotificationRecord, int64, error) {
+	if d.batcher != nil {
+		if err := d.batcher.FlushTableIfPending("notification_records"); err != nil {
+			return nil, 0, err
+		}
+	}
 	if page < 1 {
 		page = 1
 	}

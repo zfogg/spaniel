@@ -52,9 +52,6 @@ func (d *DB) InsertLintWarnings(warnings []*LintWarning) error {
 		if err := d.batcher.AppendLintWarnings(warnings); err != nil {
 			return err
 		}
-		if err := d.batcher.FlushTable("lint_warnings"); err != nil {
-			return err
-		}
 	} else if err := d.namedQuery("InsertLintWarnings").LintWarning.Create(warnings...); err != nil {
 		return err
 	}
@@ -82,19 +79,17 @@ func (d *DB) InsertMissingTraceLints(traceID, ruleID string, warnings []*LintWar
 	}
 	missing := make([]*LintWarning, 0, len(warnings))
 	for _, w := range warnings {
-		if !seen[w.SpanID] {
-			missing = append(missing, w)
-			seen[w.SpanID] = true
+		if seen[w.SpanID] || (d.batcher != nil && d.batcher.HasPendingLint(traceID, ruleID, w.SpanID)) {
+			continue
 		}
+		missing = append(missing, w)
+		seen[w.SpanID] = true
 	}
 	if len(missing) == 0 {
 		return 0, nil
 	}
 	if d.batcher != nil {
 		if err = d.batcher.AppendLintWarnings(missing); err != nil {
-			return 0, err
-		}
-		if err = d.batcher.FlushTable("lint_warnings"); err != nil {
 			return 0, err
 		}
 	} else if err = d.namedQuery("TraceLintInsertMissing").LintWarning.Create(missing...); err != nil {
@@ -111,6 +106,11 @@ func (d *DB) InsertMissingTraceLints(traceID, ruleID string, warnings []*LintWar
 }
 
 func (d *DB) ListLintWarnings(sessionID string) ([]*LintWarning, error) {
+	if d.batcher != nil {
+		if err := d.batcher.FlushTableIfPending("lint_warnings"); err != nil {
+			return nil, err
+		}
+	}
 	rows, err := d.query.LintWarning.ListWithTraceIssues(sessionID)
 	if err != nil {
 		return nil, err

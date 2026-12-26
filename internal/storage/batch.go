@@ -88,11 +88,17 @@ func (ta *tableAppender) reopen() error {
 	})
 }
 
+type lintDedupeKey struct {
+	traceID, ruleID, spanID string
+}
+
 // Batcher buffers hot-path rows and flushes them via the DuckDB Appender API.
 type Batcher struct {
-	db   *sql.DB
-	mu   sync.Mutex
-	apps map[string]*tableAppender
+	db            *sql.DB
+	mu            sync.Mutex
+	apps          map[string]*tableAppender
+	pendingLints  map[lintDedupeKey]struct{}
+	pendingNotifs map[string]struct{}
 
 	stop      chan struct{}
 	done      chan struct{}
@@ -111,10 +117,12 @@ type Batcher struct {
 // pool, so appended rows are visible to GORM reads after a flush.
 func newBatcher(db *sql.DB) (*Batcher, error) {
 	b := &Batcher{
-		db:   db,
-		apps: make(map[string]*tableAppender, len(batchTables)),
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
+		db:            db,
+		apps:          make(map[string]*tableAppender, len(batchTables)),
+		pendingLints:  make(map[lintDedupeKey]struct{}),
+		pendingNotifs: make(map[string]struct{}),
+		stop:          make(chan struct{}),
+		done:          make(chan struct{}),
 	}
 	for _, t := range batchTables {
 		ta, err := newTableAppender(db, t)
@@ -244,6 +252,11 @@ func (b *Batcher) flushTableLocked(ta *tableAppender) error {
 		return errors.Join(flushErr, recreateErr)
 	}
 	ta.pending = 0
+	if ta.table == "lint_warnings" {
+		clear(b.pendingLints)
+	} else if ta.table == "notification_records" {
+		clear(b.pendingNotifs)
+	}
 	b.recordQueueDepthLocked()
 	telemetry.Catalog().RecordStorage(context.Background(), "write", "ok", int64(pending), float64(time.Since(started).Microseconds())/1000)
 	telemetry.Catalog().RecordStorageFlush(context.Background(), ta.table, "ok", int64(pending))
@@ -299,6 +312,21 @@ func (b *Batcher) FlushTable(table string) error {
 		return nil
 	}
 	return b.flushTableLocked(b.apps[table])
+}
+
+// FlushTableIfPending flushes a single table's appender only when it has
+// buffered rows, avoiding empty-flush overhead on hot read paths.
+func (b *Batcher) FlushTableIfPending(table string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	ta := b.apps[table]
+	if ta == nil || ta.pending == 0 {
+		return nil
+	}
+	return b.flushTableLocked(ta)
 }
 
 func (b *Batcher) flush(acknowledge bool) error {
@@ -524,6 +552,9 @@ func (b *Batcher) AppendMetric(m *Metric) error {
 // AppendLintWarnings buffers lint warnings for batched columnar insertion.
 func (b *Batcher) AppendLintWarnings(warnings []*LintWarning) error {
 	for _, w := range warnings {
+		b.mu.Lock()
+		b.pendingLints[lintDedupeKey{w.TraceID, w.RuleID, w.SpanID}] = struct{}{}
+		b.mu.Unlock()
 		if err := b.append("lint_warnings",
 			w.SpanID, w.TraceID, w.SessionID, w.RuleID, w.Message, w.Severity, w.CreatedAt,
 		); err != nil {
@@ -533,9 +564,22 @@ func (b *Batcher) AppendLintWarnings(warnings []*LintWarning) error {
 	return nil
 }
 
+// HasPendingLint reports whether a lint warning is already buffered for flush.
+func (b *Batcher) HasPendingLint(traceID, ruleID, spanID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.pendingLints[lintDedupeKey{traceID, ruleID, spanID}]
+	return ok
+}
+
 // AppendNotificationRecords buffers notification records for batched columnar insertion.
 func (b *Batcher) AppendNotificationRecords(records []*NotificationRecord) error {
 	for _, r := range records {
+		if r.DedupeKey != "" {
+			b.mu.Lock()
+			b.pendingNotifs[r.DedupeKey] = struct{}{}
+			b.mu.Unlock()
+		}
 		if err := b.append("notification_records",
 			r.ID, r.Source, r.SourceID, r.Severity, r.Title, r.Body, r.Link, r.DedupeKey, r.CreatedAt,
 			nullableInt64(r.ReadAt), nullableInt64(r.AcknowledgedAt),
@@ -544,6 +588,15 @@ func (b *Batcher) AppendNotificationRecords(records []*NotificationRecord) error
 		}
 	}
 	return nil
+}
+
+// HasPendingNotification reports whether a notification with dedupeKey is
+// already buffered for flush.
+func (b *Batcher) HasPendingNotification(dedupeKey string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.pendingNotifs[dedupeKey]
+	return ok
 }
 
 func nullableInt64(v *int64) any {
