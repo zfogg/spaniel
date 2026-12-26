@@ -171,6 +171,10 @@ func (b *Batcher) loop() {
 // lost (callers account for it via drop counters), but the appender stays
 // usable for subsequent rows.
 func (b *Batcher) append(table string, args ...driver.Value) error {
+	return b.appendWithHook(table, nil, args...)
+}
+
+func (b *Batcher) appendWithHook(table string, onBuffered func(), args ...driver.Value) error {
 	started := time.Now()
 	defer func() {
 		telemetry.Catalog().RecordStorageAppend(context.Background(), table, float64(time.Since(started).Microseconds())/1000)
@@ -180,6 +184,10 @@ func (b *Batcher) append(table string, args ...driver.Value) error {
 	if b.closed {
 		return errBatcherClosed
 	}
+	return b.appendLocked(table, onBuffered, args...)
+}
+
+func (b *Batcher) appendLocked(table string, onBuffered func(), args ...driver.Value) error {
 	ta, err := b.appenderLocked(table)
 	if err != nil {
 		return err
@@ -190,6 +198,9 @@ func (b *Batcher) append(table string, args ...driver.Value) error {
 		return errors.Join(appendErr, b.recreateLocked(table))
 	}
 	ta.pending++
+	if onBuffered != nil {
+		onBuffered()
+	}
 	b.recordQueueDepthLocked()
 	telemetry.Catalog().RecordStorageBytesWritten(context.Background(), estimateRowBytes(args))
 	if ta.pending >= batchMaxRows {
@@ -214,10 +225,20 @@ func (b *Batcher) appenderLocked(table string) (*tableAppender, error) {
 	return ta, nil
 }
 
+func (b *Batcher) clearPendingDedupeLocked(table string) {
+	switch table {
+	case "lint_warnings":
+		clear(b.pendingLints)
+	case "notification_records":
+		clear(b.pendingNotifs)
+	}
+}
+
 // recreateLocked closes and reopens a table's appender after an error. On
 // failure the slot is left nil and the next append/flush retries. Caller must
 // hold b.mu.
 func (b *Batcher) recreateLocked(table string) error {
+	b.clearPendingDedupeLocked(table)
 	var closeErr error
 	if old := b.apps[table]; old != nil {
 		if err := old.close(); err != nil {
@@ -252,11 +273,7 @@ func (b *Batcher) flushTableLocked(ta *tableAppender) error {
 		return errors.Join(flushErr, recreateErr)
 	}
 	ta.pending = 0
-	if ta.table == "lint_warnings" {
-		clear(b.pendingLints)
-	} else if ta.table == "notification_records" {
-		clear(b.pendingNotifs)
-	}
+	b.clearPendingDedupeLocked(ta.table)
 	b.recordQueueDepthLocked()
 	telemetry.Catalog().RecordStorage(context.Background(), "write", "ok", int64(pending), float64(time.Since(started).Microseconds())/1000)
 	telemetry.Catalog().RecordStorageFlush(context.Background(), ta.table, "ok", int64(pending))
@@ -552,12 +569,10 @@ func (b *Batcher) AppendMetric(m *Metric) error {
 // AppendLintWarnings buffers lint warnings for batched columnar insertion.
 func (b *Batcher) AppendLintWarnings(warnings []*LintWarning) error {
 	for _, w := range warnings {
-		b.mu.Lock()
-		b.pendingLints[lintDedupeKey{w.TraceID, w.RuleID, w.SpanID}] = struct{}{}
-		b.mu.Unlock()
-		if err := b.append("lint_warnings",
-			w.SpanID, w.TraceID, w.SessionID, w.RuleID, w.Message, w.Severity, w.CreatedAt,
-		); err != nil {
+		key := lintDedupeKey{w.TraceID, w.RuleID, w.SpanID}
+		if err := b.appendWithHook("lint_warnings", func() {
+			b.pendingLints[key] = struct{}{}
+		}, w.SpanID, w.TraceID, w.SessionID, w.RuleID, w.Message, w.Severity, w.CreatedAt); err != nil {
 			return err
 		}
 	}
@@ -575,12 +590,14 @@ func (b *Batcher) HasPendingLint(traceID, ruleID, spanID string) bool {
 // AppendNotificationRecords buffers notification records for batched columnar insertion.
 func (b *Batcher) AppendNotificationRecords(records []*NotificationRecord) error {
 	for _, r := range records {
+		var onBuffered func()
 		if r.DedupeKey != "" {
-			b.mu.Lock()
-			b.pendingNotifs[r.DedupeKey] = struct{}{}
-			b.mu.Unlock()
+			key := r.DedupeKey
+			onBuffered = func() {
+				b.pendingNotifs[key] = struct{}{}
+			}
 		}
-		if err := b.append("notification_records",
+		if err := b.appendWithHook("notification_records", onBuffered,
 			r.ID, r.Source, r.SourceID, r.Severity, r.Title, r.Body, r.Link, r.DedupeKey, r.CreatedAt,
 			nullableInt64(r.ReadAt), nullableInt64(r.AcknowledgedAt),
 		); err != nil {
