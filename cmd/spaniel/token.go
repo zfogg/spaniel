@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/zfogg/spaniel/internal/security"
+	"github.com/zfogg/spaniel/internal/telemetry"
 )
 
 func tokenSubcommand() *cobra.Command {
@@ -48,7 +49,7 @@ func tokenSubcommand() *cobra.Command {
 				return fmt.Errorf("credential environment variable %q is empty", tokenEnv)
 			}
 		}
-		client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		client := &http.Client{Timeout: 15 * time.Second, Transport: telemetry.HTTPTransport(nil), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		resp, err := client.Do(req)
 		if err != nil {
 			return fmt.Errorf("connect to Spaniel: %w", err)

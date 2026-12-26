@@ -18,11 +18,12 @@ const (
 	APIService            = "spaniel-api"
 	MCPService            = "spaniel-mcp"
 	WebService            = "spaniel-web"
+	CLIService            = "spaniel-cli"
 	serviceOwnerAttribute = "spaniel.internal.service_owner"
 )
 
 func IsOwnService(name string) bool {
-	return name == APIService || name == MCPService || name == WebService
+	return name == APIService || name == MCPService || name == WebService || name == CLIService
 }
 
 type serviceOwnerKey struct{}

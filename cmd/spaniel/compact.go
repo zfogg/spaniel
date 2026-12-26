@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/zfogg/spaniel/internal/telemetry"
 )
 
 type compactResult struct {
@@ -25,7 +26,12 @@ func compactSubcommand() *cobra.Command {
 Live telemetry, schemas and indexes are preserved. Free blocks may remain in
 the database file for subsequent writes; reported sizes are physical file bytes.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			resp, err := http.Post(apiBase+"/api/settings/compact", "application/json", http.NoBody)
+			req, err := http.NewRequestWithContext(cmd.Context(), http.MethodPost, apiBase+"/api/settings/compact", http.NoBody)
+			if err != nil {
+				return fmt.Errorf("create compact request: %w", err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := telemetry.HTTPClient(0).Do(req)
 			if err != nil {
 				return fmt.Errorf("connect to spaniel at %s: %w", apiBase, err)
 			}

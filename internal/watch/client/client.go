@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/zfogg/spaniel/internal/liveevent"
+	"github.com/zfogg/spaniel/internal/telemetry"
 )
 
 type Options struct {
@@ -56,7 +57,7 @@ func New(base string, o Options) (*Client, error) {
 		return nil, fmt.Errorf("API base must be an absolute http(s) URL without query or fragment")
 	}
 	if o.HTTP == nil {
-		o.HTTP = &http.Client{}
+		o.HTTP = telemetry.HTTPClient(0)
 	}
 	if o.Timeout <= 0 {
 		o.Timeout = 10 * time.Second

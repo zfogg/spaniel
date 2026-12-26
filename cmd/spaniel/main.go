@@ -132,6 +132,7 @@ func main() {
 		mcpAllowWritesSQL bool
 	)
 
+	var cliTel *cliTelemetryState
 	root := &cobra.Command{
 		Use:          "spaniel",
 		Args:         cobra.NoArgs,
@@ -141,6 +142,7 @@ func main() {
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			initViper(v)
 			bindRootFlags(v, cmd)
+			cliTel = startCLITelemetry(cmd, v)
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -357,7 +359,9 @@ Examples:
 	root.AddCommand(mcpSubcommand())
 	root.AddCommand(tokenSubcommand())
 
-	if err := root.Execute(); err != nil {
+	_, err := root.ExecuteC()
+	cliTel.finish(err)
+	if err != nil {
 		os.Exit(1)
 	}
 }
