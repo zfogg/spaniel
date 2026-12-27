@@ -54,6 +54,9 @@ func (d *DB) GetStorageBreakdown() (*StorageBreakdown, error) {
 		}
 	}
 
+	if err := d.flushPendingLints(); err != nil {
+		return nil, err
+	}
 	tableNames := []string{"spans", "logs", "metrics", "span_events", "span_links", "sessions", "trace_issues", "lint_warnings", "notification_records", "alert_events", "metric_series_catalog"}
 	sizes, _ := d.query.Span.StorageTableSizes()
 

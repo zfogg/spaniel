@@ -81,8 +81,23 @@ jobs:
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
 
+  go-test:
+    needs: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+      - run: go test ./internal/... ./cmd/... -race -count=1
+
   docker-manifest:
-    needs: docker
+    needs: [docker, go-test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

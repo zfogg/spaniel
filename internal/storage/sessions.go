@@ -71,6 +71,9 @@ func (d *DB) ActiveSessionLabel() string {
 }
 
 func (d *DB) ListSessions() ([]*Session, error) {
+	if err := d.flushPendingLints(); err != nil {
+		return nil, err
+	}
 	rows, err := d.query.Session.ListWithStats()
 	if err != nil {
 		return nil, err

@@ -46,6 +46,9 @@ func (d *DB) GetServiceSummary(sessionID, service string, fromNs, toNs int64, li
 	if err != nil {
 		return out, err
 	}
+	if err := d.flushPendingLints(); err != nil {
+		return out, err
+	}
 	out.Findings, err = d.query.Span.ServiceFindings(sessionID, service, fromNs, toNs, limit)
 	if err != nil {
 		return out, err

@@ -121,6 +121,9 @@ func (d *DB) searchLint(rule, sessionID string, limit int) ([]*SearchResult, err
 	}
 
 	// Other lint rules: match lint_warnings.rule_id, grouped by trace.
+	if err := d.flushPendingLints(); err != nil {
+		return nil, err
+	}
 	rows, err := d.query.LintWarning.SearchByRule(sessionID, "%"+rule+"%", limit)
 	if err != nil {
 		return nil, err

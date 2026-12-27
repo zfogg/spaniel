@@ -166,6 +166,9 @@ func (d *DB) ListSpans(f SpanFilter) ([]*SpanRow, error) {
 	if f.Page < 1 {
 		f.Page = 1
 	}
+	if err := d.flushPendingLints(); err != nil {
+		return nil, err
+	}
 	rows, err := d.query.Span.ListTagged(f.SessionID, f.Service, f.Name, f.HasKind, f.Kind, f.HasStatus, f.StatusCode, f.FromNs, f.ToNs, f.MinDurationNs, f.Tag, f.Sort, f.Limit, (f.Page-1)*f.Limit, f.Services, encodeAttributeFilters(f.Attributes), encodeAttributeFilters(f.ResourceAttributes))
 	if err != nil {
 		return nil, err
@@ -189,6 +192,11 @@ func (d *DB) ListSpans(f SpanFilter) ([]*SpanRow, error) {
 // truthful without making callers load every row.
 func (d *DB) CountSpans(f SpanFilter) (int, error) {
 	if len(f.Attributes) > 0 || len(f.ResourceAttributes) > 0 {
+		if f.Tag != "" {
+			if err := d.flushPendingLints(); err != nil {
+				return 0, err
+			}
+		}
 		rows, err := d.query.Span.CountTagged(f.SessionID, f.Service, f.Name, f.HasKind, f.Kind, f.HasStatus, f.StatusCode, f.FromNs, f.ToNs, f.MinDurationNs, f.Tag, f.Services, encodeAttributeFilters(f.Attributes), encodeAttributeFilters(f.ResourceAttributes))
 		if err != nil {
 			return 0, err
