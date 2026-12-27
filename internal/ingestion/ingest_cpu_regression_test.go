@@ -21,6 +21,9 @@ func TestIngestLintBurstCPUBudget(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping CPU budget test in -short mode")
 	}
+	if raceDetectorEnabled {
+		t.Skip("skipping strict CPU budget assertion under -race instrumentation")
+	}
 	db, err := storage.Open(filepath.Join(t.TempDir(), "cpu-budget.duckdb"))
 	if err != nil {
 		t.Fatal(err)

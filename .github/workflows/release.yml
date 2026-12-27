@@ -95,6 +95,7 @@ jobs:
           go-version: stable
           cache: true
       - run: go test ./internal/... ./cmd/... -race -count=1
+      - run: go test -run TestIngestLintBurstCPUBudget ./internal/ingestion -count=1
 
   docker-manifest:
     needs: [docker, go-test]
