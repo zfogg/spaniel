@@ -1,6 +1,98 @@
-.PHONY: dev build build-server run test test-coverage test-extensive test-storage test-ingestion test-mcp-e2e test-telemetry generate verify-generated setup
+.PHONY: all dev build build-server install uninstall run test test-coverage test-extensive test-storage test-ingestion test-mcp-e2e test-telemetry generate verify-generated setup help
 
-.DEFAULT_GOAL := dev
+.DEFAULT_GOAL := all
+
+all: build
+
+_RAW_DEBUG := $(strip $(DEBUG))
+_RAW_RELEASE := $(strip $(RELEASE))
+
+ifneq ($(_RAW_DEBUG),)
+ifeq ($(filter 0 1,$(_RAW_DEBUG)),)
+$(error DEBUG must be 0 or 1 (got '$(DEBUG)'))
+endif
+endif
+ifneq ($(_RAW_RELEASE),)
+ifeq ($(filter 0 1,$(_RAW_RELEASE)),)
+$(error RELEASE must be 0 or 1 (got '$(RELEASE)'))
+endif
+endif
+ifneq ($(_RAW_DEBUG),)
+ifneq ($(_RAW_RELEASE),)
+ifeq ($(_RAW_DEBUG),$(_RAW_RELEASE))
+$(error Conflicting build flags: DEBUG=$(_RAW_DEBUG) and RELEASE=$(_RAW_RELEASE) cannot both be $(_RAW_DEBUG))
+endif
+endif
+endif
+
+ifneq ($(_RAW_DEBUG),)
+IS_DEBUG := $(_RAW_DEBUG)
+else ifneq ($(_RAW_RELEASE),)
+IS_DEBUG := $(if $(filter 1,$(_RAW_RELEASE)),0,1)
+else
+IS_DEBUG := 0
+endif
+IS_RELEASE := $(if $(filter 1,$(IS_DEBUG)),0,1)
+DEBUG := $(IS_DEBUG)
+RELEASE := $(IS_RELEASE)
+
+ifeq ($(OS),Windows_NT)
+UNAME_S ?= Windows_NT
+UNAME_M ?= $(PROCESSOR_ARCHITECTURE)
+else
+UNAME_S ?= $(shell uname -s)
+UNAME_M ?= $(shell uname -m)
+endif
+
+HOMEBREW_PREFIX_CANDIDATE ?= /opt/homebrew
+ifneq ($(strip $(SUDO_USER)$(DOAS_USER)),)
+IS_ELEVATED := 1
+else ifneq ($(UNAME_S),Windows_NT)
+ifeq ($(shell id -u 2>/dev/null),0)
+IS_ELEVATED := 1
+else
+IS_ELEVATED := 0
+endif
+else
+IS_ELEVATED := 0
+endif
+
+ifeq ($(UNAME_S),Windows_NT)
+DEFAULT_PREFIX :=
+else ifeq ($(IS_ELEVATED),1)
+ifeq ($(UNAME_S),Darwin)
+ifneq ($(wildcard $(HOMEBREW_PREFIX_CANDIDATE)),)
+DEFAULT_PREFIX := $(HOMEBREW_PREFIX_CANDIDATE)
+else ifeq ($(UNAME_M),arm64)
+DEFAULT_PREFIX := $(HOMEBREW_PREFIX_CANDIDATE)
+else
+DEFAULT_PREFIX := /usr/local
+endif
+else
+DEFAULT_PREFIX := /usr
+endif
+else
+DEFAULT_PREFIX := $(HOME)/.local
+endif
+
+ifeq ($(origin prefix),command line)
+ifneq ($(origin PREFIX),command line)
+PREFIX := $(prefix)
+endif
+endif
+ifneq ($(strip $(PREFIX)),)
+else ifneq ($(strip $(prefix)),)
+PREFIX := $(prefix)
+else
+PREFIX := $(DEFAULT_PREFIX)
+endif
+DESTDIR ?=
+
+ifeq ($(RELEASE),1)
+STRIP_LDFLAGS := -s -w
+else
+STRIP_LDFLAGS :=
+endif
 
 .PHONY: test-security lint-go
 test-security:
@@ -63,15 +155,96 @@ dev:
 build:
 	cd frontend && pnpm build
 	$(MAKE) build-server
+	$(MAKE) build-assert
 
 build-server:
 	mkdir -p $(BIN_DIR)
-	go build -ldflags "-X main.version=$$(git describe --tags --dirty 2>/dev/null || echo unknown) -X main.gitSHA=$$(git rev-parse HEAD 2>/dev/null || echo unknown)" -o $(BIN) ./cmd/spaniel
+	$(GO) build -ldflags "$(STRIP_LDFLAGS) -X main.version=$$(git describe --tags --dirty 2>/dev/null || echo unknown) -X main.gitSHA=$$(git rev-parse HEAD 2>/dev/null || echo unknown)" -o $(BIN) ./cmd/spaniel
 
 .PHONY: build-assert test-assert
 build-assert:
 	mkdir -p $(BIN_DIR)
-	go build -o $(BIN_DIR)/spaniel-assert$(EXE) ./cmd/spaniel-assert
+	$(GO) build -ldflags "$(STRIP_LDFLAGS)" -o $(BIN_DIR)/spaniel-assert$(EXE) ./cmd/spaniel-assert
+
+ifeq ($(UNAME_S),Windows_NT)
+install:
+ifeq ($(strip $(PREFIX)),)
+	$(error PREFIX is required on Windows (for example: make install PREFIX=C:/path/to/install))
+endif
+	$(MAKE) build
+	@set -eu; \
+	prefix_clean='$(PREFIX)'; prefix_clean=$${prefix_clean%/}; \
+	destdir_clean='$(DESTDIR)'; destdir_clean=$${destdir_clean%/}; \
+	if [ -n "$$destdir_clean" ]; then \
+		case "$$prefix_clean" in /*) install_root="$$destdir_clean$$prefix_clean" ;; *) install_root="$$destdir_clean/$$prefix_clean" ;; esac; \
+	else \
+		install_root="$$prefix_clean"; \
+	fi; \
+	mkdir -p "$$install_root/bin"; \
+	cp "$(BIN)" "$$install_root/bin/spaniel$(EXE)"; \
+	cp "$(BIN_DIR)/spaniel-assert$(EXE)" "$$install_root/bin/spaniel-assert$(EXE)"; \
+	printf '\nInstall prefix: %s\n' "$(PREFIX)"; \
+	if [ -n "$(DESTDIR)" ]; then printf 'Staging DESTDIR: %s\n' "$(DESTDIR)"; fi; \
+	printf 'Primary targets:\n  %s\n  %s\n' "$$install_root/bin/spaniel$(EXE)" "$$install_root/bin/spaniel-assert$(EXE)"
+else
+install:
+	@set -eu; \
+	if [ -z "$(strip $(PREFIX))" ]; then \
+		printf 'Error: PREFIX is required.\n' >&2; \
+		exit 1; \
+	fi; \
+	elevated=0; \
+	if [ -n "$${SUDO_USER:-}" ] || [ -n "$${DOAS_USER:-}" ]; then \
+		elevated=1; \
+	elif [ "$$(id -u 2>/dev/null || echo 1)" = "0" ] && [ -x "$(BIN)" ] && [ -x "$(BIN_DIR)/spaniel-assert$(EXE)" ]; then \
+		elevated=1; \
+	fi; \
+	if [ "$$elevated" = "1" ]; then \
+		if [ ! -x "$(BIN)" ] || [ ! -x "$(BIN_DIR)/spaniel-assert$(EXE)" ]; then \
+			printf 'Error: spaniel binaries are not built. Run "make" first, then run "sudo make install".\n' >&2; \
+			exit 1; \
+		fi; \
+	else \
+		$(MAKE) build; \
+	fi; \
+	prefix_clean='$(PREFIX)'; prefix_clean=$${prefix_clean%/}; \
+	destdir_clean='$(DESTDIR)'; destdir_clean=$${destdir_clean%/}; \
+	if [ -n "$$destdir_clean" ]; then \
+		case "$$prefix_clean" in /*) install_root="$$destdir_clean$$prefix_clean" ;; *) install_root="$$destdir_clean/$$prefix_clean" ;; esac; \
+	else \
+		install_root="$$prefix_clean"; \
+	fi; \
+	umask 022; \
+	mkdir -p "$$install_root/bin"; \
+	for pair in "$(BIN):spaniel$(EXE)" "$(BIN_DIR)/spaniel-assert$(EXE):spaniel-assert$(EXE)"; do \
+		src=$${pair%%:*}; name=$${pair#*:}; \
+		target="$$install_root/bin/$$name"; \
+		cp "$$src" "$$target.tmp.$$$$"; \
+		chmod 755 "$$target.tmp.$$$$"; \
+		mv -f "$$target.tmp.$$$$" "$$target"; \
+	done; \
+	printf '\nInstall prefix: %s\n' "$(PREFIX)"; \
+	if [ -n "$(DESTDIR)" ]; then printf 'Staging DESTDIR: %s\n' "$(DESTDIR)"; fi; \
+	printf 'Primary targets:\n  %s\n  %s\n' "$$install_root/bin/spaniel$(EXE)" "$$install_root/bin/spaniel-assert$(EXE)"
+endif
+
+uninstall:
+ifeq ($(strip $(PREFIX)),)
+	$(error PREFIX is required (for example: make uninstall PREFIX=C:/path/to/install))
+endif
+	@set -eu; \
+	prefix_clean='$(PREFIX)'; prefix_clean=$${prefix_clean%/}; \
+	destdir_clean='$(DESTDIR)'; destdir_clean=$${destdir_clean%/}; \
+	if [ -n "$$destdir_clean" ]; then \
+		case "$$prefix_clean" in /*) install_root="$$destdir_clean$$prefix_clean" ;; *) install_root="$$destdir_clean/$$prefix_clean" ;; esac; \
+	else \
+		install_root="$$prefix_clean"; \
+	fi; \
+	rm -f "$$install_root/bin/spaniel$(EXE)" "$$install_root/bin/spaniel-assert$(EXE)"
+
+help:
+	@echo 'Targets: all build build-server build-assert install uninstall dev run test generate setup help'
+	@echo 'Options: DEBUG=$(DEBUG) RELEASE=$(RELEASE) PREFIX=$(PREFIX) DESTDIR=$(DESTDIR)'
 
 test-assert:
 	mkdir -p $(BIN_DIR)
