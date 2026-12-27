@@ -345,3 +345,27 @@ jobs:
           fi
           git commit -m "spaniel ${VERSION}"
           git push
+
+  notify-success:
+    needs: [frontend, docker, go-test, docker-manifest, build, binaries]
+    if: ${{ success() }}
+    uses: ./.github/workflows/notify.yml
+    with:
+      subject: "✅ spaniel release ${{ github.ref_name }}"
+      body: "Release succeeded for ${{ github.ref_name }} (${{ github.sha }})."
+      url: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+    secrets:
+      PUSHOVER_TOKEN: ${{ secrets.PUSHOVER_TOKEN }}
+      PUSHOVER_USER: ${{ secrets.PUSHOVER_USER }}
+
+  notify-failure:
+    needs: [frontend, docker, go-test, docker-manifest, build, binaries]
+    if: ${{ failure() }}
+    uses: ./.github/workflows/notify.yml
+    with:
+      subject: "❌ spaniel release ${{ github.ref_name }}"
+      body: "Release failed for ${{ github.ref_name }} (${{ github.sha }}). frontend=${{ needs.frontend.result }} docker=${{ needs.docker.result }} go-test=${{ needs.go-test.result }} manifest=${{ needs.docker-manifest.result }} build=${{ needs.build.result }} binaries=${{ needs.binaries.result }}"
+      url: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+    secrets:
+      PUSHOVER_TOKEN: ${{ secrets.PUSHOVER_TOKEN }}
+      PUSHOVER_USER: ${{ secrets.PUSHOVER_USER }}
