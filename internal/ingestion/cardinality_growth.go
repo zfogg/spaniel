@@ -31,11 +31,11 @@ type cardinalityQueue struct {
 	workers sync.WaitGroup
 }
 
-func (q *cardinalityQueue) submit(job func(context.Context)) {
+func (q *cardinalityQueue) submit(job func(context.Context)) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
-		return
+		return false
 	}
 	if q.jobs == nil {
 		jobs := make(chan func(context.Context), 4096)
@@ -54,9 +54,11 @@ func (q *cardinalityQueue) submit(job func(context.Context)) {
 	}
 	select {
 	case q.jobs <- job:
+		return true
 	default:
 		// Diagnostic only. A subsequent evaluation can read the same durable history.
 		slog.Warn("metric cardinality queue full")
+		return false
 	}
 }
 
@@ -92,25 +94,65 @@ type metricEvaluationSlot struct {
 	at  int64
 }
 
-// A fixed-size throttle bounds diagnostic work independently of stream count.
-// Open addressing keeps hash collisions from permanently hiding busy streams.
-func (p *Pipeline) scheduleMetricCardinality(ctx context.Context, session, service, name string) {
+type metricCardinalityStream struct {
+	session, service, name string
+}
+
+func metricEvaluationKey(session, service, name string) uint64 {
 	h := fnv.New64a()
-	_, _ = h.Write([]byte(session + "\x00" + service + "\x00" + name))
+	_, _ = h.Write([]byte(session))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(service))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(name))
 	key := h.Sum64()
 	if key == 0 {
-		key = 1
+		return 1
 	}
+	return key
+}
+
+// A fixed-size throttle bounds diagnostic work independently of stream count.
+// Open addressing keeps hash collisions from permanently hiding busy streams.
+// Per-batch coalescing avoids queuing redundant post-persist checks, while the
+// cooldown slot is reserved only after the batch is durable and the diagnostic
+// queue accepts the job.
+func (p *Pipeline) scheduleMetricCardinality(ctx context.Context, session, service, name string) {
+	if stage := effects(ctx); stage != nil {
+		stream := metricCardinalityStream{session: session, service: service, name: name}
+		if _, seen := stage.cardinalitySeen[stream]; seen {
+			return
+		}
+		if len(stage.cardinalitySeen) >= len(p.metricEvaluation) {
+			return
+		}
+		if stage.cardinalitySeen == nil {
+			stage.cardinalitySeen = make(map[metricCardinalityStream]struct{})
+		}
+		stage.cardinalitySeen[stream] = struct{}{}
+	}
+	epoch := p.store.MetricCatalogEpoch()
+	parentSpan := trace.SpanContextFromContext(ctx)
+	p.afterPersist(ctx, func() {
+		p.admitMetricCardinality(session, service, name, epoch, parentSpan)
+	})
+}
+
+func (p *Pipeline) admitMetricCardinality(session, service, name string, epoch uint64, parentSpan trace.SpanContext) bool {
+	if p.store.MetricCatalogEpoch() != epoch {
+		return false
+	}
+	key := metricEvaluationKey(session, service, name)
 	now := time.Now().UnixNano()
 	p.metricEvaluationMu.Lock()
+	defer p.metricEvaluationMu.Unlock()
 	available := -1
 	for offset := range p.metricEvaluation {
 		i := int((key + uint64(offset)) % uint64(len(p.metricEvaluation)))
 		slot := p.metricEvaluation[i]
 		if slot.key == key {
 			if now >= slot.at && now-slot.at < int64(time.Minute) {
-				p.metricEvaluationMu.Unlock()
-				return
+				return false
 			}
 			available = i
 			break
@@ -120,31 +162,28 @@ func (p *Pipeline) scheduleMetricCardinality(ctx context.Context, session, servi
 		}
 	}
 	if available < 0 {
-		p.metricEvaluationMu.Unlock()
-		return
+		return false
+	}
+	if !p.cardinality.submit(func(worker context.Context) {
+		if !waitForDiagnosticSlot(worker, p.store.TryBeginIngestion) {
+			return
+		}
+		defer p.store.EndIngestion()
+		if p.store.MetricCatalogEpoch() != epoch {
+			return
+		}
+		diagnosticCtx := worker
+		if parentSpan.IsValid() {
+			diagnosticCtx = trace.ContextWithSpanContext(worker, parentSpan)
+		}
+		diagnostic, cancel := context.WithTimeout(diagnosticCtx, 30*time.Second)
+		defer cancel()
+		p.evaluateMetricCardinality(diagnostic, session, service, name, now)
+	}) {
+		return false
 	}
 	p.metricEvaluation[available] = metricEvaluationSlot{key: key, at: now}
-	p.metricEvaluationMu.Unlock()
-	epoch := p.store.MetricCatalogEpoch()
-	parentSpan := trace.SpanContextFromContext(ctx)
-	p.afterPersist(ctx, func() {
-		p.cardinality.submit(func(worker context.Context) {
-			if !waitForDiagnosticSlot(worker, p.store.TryBeginIngestion) {
-				return
-			}
-			defer p.store.EndIngestion()
-			if p.store.MetricCatalogEpoch() != epoch {
-				return
-			}
-			diagnosticCtx := worker
-			if parentSpan.IsValid() {
-				diagnosticCtx = trace.ContextWithSpanContext(worker, parentSpan)
-			}
-			diagnostic, cancel := context.WithTimeout(diagnosticCtx, 30*time.Second)
-			defer cancel()
-			p.evaluateMetricCardinality(diagnostic, session, service, name, now)
-		})
-	})
+	return true
 }
 
 func (p *Pipeline) evaluateMetricCardinality(ctx context.Context, session, service, name string, now int64) {

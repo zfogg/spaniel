@@ -230,12 +230,13 @@ func isTrustedSelfTelemetry(ctx context.Context) bool {
 }
 
 type batchEffects struct {
-	after      []func()
-	complete   []func(error)
-	prepare    map[detectorKey]func() error
-	live       bool
-	flushCtx   context.Context
-	instrument bool
+	after           []func()
+	complete        []func(error)
+	prepare         map[detectorKey]func() error
+	cardinalitySeen map[metricCardinalityStream]struct{}
+	live            bool
+	flushCtx        context.Context
+	instrument      bool
 }
 
 func effects(ctx context.Context) *batchEffects {
