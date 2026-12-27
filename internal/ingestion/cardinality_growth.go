@@ -16,6 +16,7 @@ import (
 	"github.com/zfogg/spaniel/internal/goroutine"
 	"github.com/zfogg/spaniel/internal/ingestion/detectors"
 	"github.com/zfogg/spaniel/internal/storage"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const metricSeriesLimit = storage.MetricSeriesLimit
@@ -125,6 +126,7 @@ func (p *Pipeline) scheduleMetricCardinality(ctx context.Context, session, servi
 	p.metricEvaluation[available] = metricEvaluationSlot{key: key, at: now}
 	p.metricEvaluationMu.Unlock()
 	epoch := p.store.MetricCatalogEpoch()
+	parentSpan := trace.SpanContextFromContext(ctx)
 	p.afterPersist(ctx, func() {
 		p.cardinality.submit(func(worker context.Context) {
 			if !waitForDiagnosticSlot(worker, p.store.TryBeginIngestion) {
@@ -134,7 +136,11 @@ func (p *Pipeline) scheduleMetricCardinality(ctx context.Context, session, servi
 			if p.store.MetricCatalogEpoch() != epoch {
 				return
 			}
-			diagnostic, cancel := context.WithTimeout(worker, 30*time.Second)
+			diagnosticCtx := worker
+			if parentSpan.IsValid() {
+				diagnosticCtx = trace.ContextWithSpanContext(worker, parentSpan)
+			}
+			diagnostic, cancel := context.WithTimeout(diagnosticCtx, 30*time.Second)
 			defer cancel()
 			p.evaluateMetricCardinality(diagnostic, session, service, name, now)
 		})
